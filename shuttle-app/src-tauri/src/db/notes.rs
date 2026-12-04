@@ -290,6 +290,27 @@ impl Database {
 
     // ----- note items -----
 
+    /// Every note with a timer or alarm, across chats (for the calendar).
+    pub fn timed_notes(&self) -> Result<Vec<ChatNote>, DbError> {
+        let conn = self.catalog.conn.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {NOTE_COLS} FROM chat_notes WHERE fire_at IS NOT NULL ORDER BY fire_at"
+        ))?;
+        let rows = stmt.query_map([], map_note_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
+    /// Open todos with a due date, across chats (for the calendar).
+    pub fn dated_todos(&self) -> Result<Vec<ChatTodo>, DbError> {
+        let conn = self.catalog.conn.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TODO_COLS} FROM chat_todos
+             WHERE done = 0 AND due_at IS NOT NULL AND due_at != '' ORDER BY due_at"
+        ))?;
+        let rows = stmt.query_map([], map_todo_row)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+    }
+
     pub fn list_notes(&self, conversation_id: &str) -> Result<Vec<ChatNote>, DbError> {
         let conn = self.catalog.conn.lock();
         let mut stmt = conn.prepare(&format!(

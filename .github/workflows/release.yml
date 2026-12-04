@@ -175,6 +175,12 @@ jobs:
           POSTHOG_HOST: ${{ vars.POSTHOG_HOST }}
           SHUTTLE_BUILD_CHANNEL: ${{ needs.resolve-environment.outputs.channel }}
           SHUTTLE_GIT_COMMIT: ${{ github.sha }}
+          # Shuttle's own Telegram app key (my.telegram.org), so Telegram logs in with just a QR code.
+          SHUTTLE_TELEGRAM_API_ID: ${{ vars.TELEGRAM_API_ID }}
+          SHUTTLE_TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+          # Shuttle's own Google OAuth desktop client, for calendar sign-in.
+          SHUTTLE_GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
+          SHUTTLE_GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           SHUTTLE_COMPONENTS_BASE_URL: ${{ vars.SHUTTLE_COMPONENTS_BASE_URL || format('https://github.com/{0}/releases/download', github.repository) }}
           # macOS signing and notarization (read by `tauri build` when all are set).
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}

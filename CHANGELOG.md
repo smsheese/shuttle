@@ -9,6 +9,62 @@ Versions **0.0.1–0.0.9** reconstruct the development history from Cursor agent
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-04
+
+### Added
+- Calendar: add your own events, tasks and reminders, with no account needed or straight into a connected Google calendar. One time or repeating (daily on chosen weekdays, weekly, or monthly on chosen days), once or several times a day, with a notification, tagged people from your chats and contacts, a meeting link, a location or Google Maps link and a description. Tags are never sent or invited.
+- Calendar: a new Calendar button in the sidebar opens a Week view, with Month and Agenda views beside it, and shows the calendars of any number of Google accounts, with a colour and on/off switch per calendar, Personal and Work groups, event details and Join buttons. Chat reminders, scheduled messages and dated todos appear in the same view and open their chat; none of that is sent anywhere. Sign-in opens your browser. Shuttle needs a Google OAuth client, either built in (`SHUTTLE_GOOGLE_CLIENT_ID` / `SHUTTLE_GOOGLE_CLIENT_SECRET`) or your own; see [docs/calendar.md](docs/calendar.md).
+- Instagram posts, reels and shared stories in a chat show as native cards: picture, author and caption, with the video playing in Shuttle's own player after a click and "Open on Instagram" for the original. Photos, videos and voice messages sent directly in a DM show too. A carousel shows its first slide.
+- Beside a shared Instagram post or reel: author, title, description and the counts of views, likes, comments, reposts, shares and saves, with like, save into "Saved" or one of your collections, comment threads (read, page through, view replies, reply) in a movable window, share to your Instagram chats and copy link. Instagram does not send every count; a missing one shows as "—". Reposting opens Instagram. Details load when the post is downloaded or when you ask for them.
+- Instagram stories appear on the Updates screen, like WhatsApp status, and play in the same viewer. The list refreshes every 15 minutes and covers up to 40 accounts. Viewing a story in Shuttle does not report it as seen.
+
+### Fixed
+- Instagram: direct chats in the conversation list now show the person's profile picture instead of their initials.
+- A network whose components are all installed no longer needs the component manifest to start. After an app update, accounts could fail with "Component manifest URL not configured" although nothing had to be downloaded.
+- Instagram: when Instagram answers that the account was logged out, it is now shown as signed out and Shuttle stops asking, instead of staying "connected" and retrying.
+- Instagram: while Instagram refuses the inbox until a login is confirmed, Shuttle now waits 5 minutes, then longer (up to an hour), instead of asking every minute, and logs the reason Instagram gave.
+- Instagram: when Instagram asked to confirm the login there was no way to sign in again. The error now has a "Log in again" button, the account's right-click menu always offers it, it starts a new session, and an account whose session is gone is shown as signed out. A security challenge can no longer make the connector wait for terminal input.
+- Instagram: a shared reel often could not play, because Instagram's embedded player only offered "Watch on Instagram".
+- Instagram: the connector now accepts requests (such as a media download) while the first history sync is still running.
+- `npm run tauri dev` runs the repo's connector scripts even when an installed build has downloaded its own.
+- Long sign-in tokens are split across several keyring entries, because Windows Credential Manager holds only 2560 bytes per entry. When a keyring save fails, the older keyring entry no longer wins over the newer value saved to the fallback file.
+
+## [0.8.0] - 2026-12-04
+
+### Added
+- Telegram photos, videos, GIFs, video and voice messages, audio, documents and still stickers show in the chat and open in the media viewer. They download on demand (or automatically, following the auto-download settings), with Telegram's built-in preview shown first. Messages synced earlier as "Photo" or "Video" labels are upgraded when their history is read again. Animated stickers still show a label.
+- Instagram reels and posts shared in a chat play in place, in the same player card as YouTube and Vimeo (tall layout), with "Open in browser" as the fallback.
+- Telegram folders: when the selected account is Telegram, a short row above the chat list shows its folders ("All" plus each folder, scrolling sideways when there are many). Clicking a folder lists only the chats inside it, with the usual paging, and clicking it again (or "All") shows everything. Folders follow Telegram, including automatic ones such as Unread and Personal, and chats moving in or out of a folder update live. Chats that sit in Telegram's archive now show under Archived instead of the main list.
+- A new account is kept only once its login succeeds. If the QR scan, code or password fails, or you close the form or go back, the half-added account is deleted instead of staying in the sidebar, and one left behind by a crash is removed at the next start. Accounts that have logged in before are never touched.
+- Log in again: when an account is signed out (its session ended or it never finished logging in), selecting it shows a "Log in again" bar, and its right-click menu has "Log in again", which opens the QR code (or phone number) step for that same account without losing its chats.
+- Telegram can log in with a QR code, like Telegram Desktop: pick "QR code" (the default) in the Telegram form, enter your `api_id` / `api_hash`, and scan the code under Settings → Devices → Link Desktop Device on your phone. The code refreshes itself about every 30 seconds, and a two-step verification password is asked for afterwards if the account has one. "Phone number" still works. The connector sends the link with the new `qr_link` auth method, and the form draws it with `qrcode-generator` (MIT).
+- Shuttle can carry its own Telegram `api_id` / `api_hash` (`SHUTTLE_TELEGRAM_API_ID` / `SHUTTLE_TELEGRAM_API_HASH`, from `.env` or baked into release builds from the `TELEGRAM_API_ID` repository variable and `TELEGRAM_API_HASH` secret). When they are set the Telegram form shows only the QR code or phone number; when they are missing it still asks for them, because Telegram's library cannot start without them.
+
+### Changed
+- Message notifications say who wrote, where and on which account: the chat name for a direct chat, "Sender · Group" for groups and channels, then a line such as "Telegram · Work", then the message. Photos and other media show a short label instead of `[image]`.
+- Telegram and Instagram now report who wrote each incoming message, so groups show sender names in the chat and in notifications.
+- Telegram: large accounts are usable right away. The chat list fills in order of last activity, with each chat's time and preview, before its messages are read. Messages are then read newest chat first: the 100 most recent chats, after which the rest of the chat list, the archive and the folders load and older chats are synced in the background. Only one background request runs at a time, so new messages no longer wait behind the backlog, and opening a chat reads it at once. A restart only reads what is new. Only the first 200 chat pictures are fetched up front; the rest load as their rows appear.
+
+### Fixed
+- WhatsApp: a view once photo, video or voice message gave no sign at all. It now appears in its chat as "View once photo, video or voice message. Open it on your phone.", counts as unread and notifies. WhatsApp keeps the content on the phone, and GOWA only logs that one arrived, so GOWA now runs in debug mode and the connector reads that line; debug lines are never written to disk.
+- Accounts with many chats processed events very slowly (over a second for each chat not stored yet with 24,000 chats), which held back new messages for a long time. Looking chats up by alias now uses an index, and the unread total reads only unread chats.
+- The chat list no longer grows without limit while older chats sync: a chat that belongs further down than what is loaded appears when you scroll to it.
+- Windows: desktop notifications said "Windows PowerShell" instead of "Shuttle". Shuttle now registers its own app identity, with its name and icon, and sends every notification under it. On macOS, installed builds now send notifications as Shuttle too.
+- Instagram: "action log" rows no longer appear as `[action log]` messages, and shared links lose their tracking parameters.
+- Instagram: reels, posts, stories and links shared in a chat now appear (as a link card with the post's URL) instead of an empty or missing message.
+- Instagram and Messenger logins no longer fail with "instagrapi is not installed" when the downloaded library pack was extracted one folder too deep; the app now finds either layout, and new packs are built flat. Packs must be built with the same Python minor version as the bundled runtime.
+- Telegram pinned chats never showed in the pinned row: the connector now reports each chat's pin from Telegram's main list and archive, and follows pin and unpin as they happen. Pins inside a single folder are not mirrored.
+- Telegram loaded only the last message of each chat: TDLib often answers the first history request with just the newest message, and the connector took that as the end. It now keeps asking from the oldest message it has until Telegram has nothing older, reads up to 100 messages per chat in the background, and reads 200 more each time a chat is opened. Photos, voice messages, stickers and the like show a label ("Photo: caption") instead of `[messagePhoto]`.
+- Telegram profile pictures: chats, and your own account in the sidebar rail (with its Telegram badge), now get their photos. The connector downloads them through TDLib and answers `fetch_avatar`.
+- Telegram showed the whole account as failed after any single failed request (a chat it cannot read, a picture that is gone). Errors after login are now only logged; errors during login still show.
+- Login prompts (QR codes, codes, errors) are only applied to the account being set up, so another account's background QR refresh can no longer replace the code on screen.
+- Telegram never started logging in: TDLib stays silent until it gets a first request, and the connector never sent one. It now sends one, and turns TDLib's request logging down so it no longer floods Shuttle's log.
+- Windows: the WhatsApp connector crashed the moment it started (`ctypes.CDLL(None)` raises `TypeError` on Windows, and only Linux needs that glibc heap tuning), so Shuttle restarted it every 2 seconds without end. That is what made console windows open and close non-stop and kept the WhatsApp QR code from ever appearing.
+- Windows: Shuttle no longer flashes a console window for each helper it runs (Python, GOWA, signal-cli, `tasklist`, `taskkill`, PowerShell). Every child is started with `CREATE_NO_WINDOW`, on the Rust side (`process_tree::hide_console`) and the Python side (`shuttle_ipc.no_window_kwargs`).
+- A sidecar that keeps dying right after it starts is now restarted with a growing delay (2, 4, 8, 16, then 30 seconds) and, after 6 quick exits in a row, left stopped with an error on the account instead of looping forever.
+- Windows: Telegram failed with "Component native:tdlib not available for platform windows-x86_64" because no Windows TDLib was ever published. `connectors/tdlib/fetch.sh` now gets `tdjson.dll` and its OpenSSL, zlib and C++ runtime DLLs from the `tdjson` wheel on PyPI (SHA-256 checked). Windows arm64 still has no TDLib build.
+- Windows: `terminate_pid` no longer raises on the missing `signal.SIGKILL`, and `pid_alive` no longer calls `os.kill(pid, 0)`, which on Windows sends a Ctrl+C event instead of checking the process. It now asks the OS whether the process is still running. The parent-process watchdog no longer spins if its wait fails.
+
 ## [0.7.0] - 2026-11-24
 
 ### Added

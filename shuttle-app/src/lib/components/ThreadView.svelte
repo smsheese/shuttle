@@ -14,6 +14,8 @@
   import ContactCard from '$lib/components/ContactCard.svelte';
   import LocationCard from '$lib/components/LocationCard.svelte';
   import LinkPreviewCard from '$lib/components/LinkPreviewCard.svelte';
+  import SharedPostHeader from '$lib/components/SharedPostHeader.svelte';
+  import SharedPostPanel from '$lib/components/SharedPostPanel.svelte';
   import { firstUrl, richPayload } from '$lib/messageKinds';
   import { pollDataFromMessage } from '$lib/poll';
   import { giphyUrlToBase64, type GiphyItem } from '$lib/giphy';
@@ -802,6 +804,8 @@
       if (mediaFailed(msg) || path) continue;
       // Only media the effective setting (chat override, else account default) allows is fetched
       // by itself; everything else waits for the user. Voice notes still download on play.
+      // A shared post costs an Instagram API call to fetch, so it waits for a click.
+      if (msg.metadata?.share_url) continue;
       if (!shouldAutoDownload(kind, chatPrefs, accountPrefs, mediaSizeFromMessage(msg)) || requestedMedia.has(msg.id)) continue;
       requestedMedia.add(msg.id);
       downloading = toggleIn(downloading, msg.id, true);
@@ -1662,6 +1666,7 @@
         {@const caption = captionText(msg)}
         {@const filename = mediaFilename(msg)}
         {@const revoked = isRevoked(msg)}
+        {@const sharedPost = !!msg.metadata?.share_url && msg.metadata?.share_kind !== 'story' && !revoked}
         {@const previewUrl = !rich && !revoked && !kind ? firstUrl(msg.body) : null}
         {@const translation = translations[msg.id]}
         {@const hasContent = !!kind || !!caption || revoked}
@@ -1708,6 +1713,8 @@
             class="bubble"
             class:image-bubble={(kind === 'image' || kind === 'sticker') && !!media}
             class:sticker-bubble={kind === 'sticker' && !caption && !msg.reply}
+            class:share-bubble={!!msg.metadata?.share_url && !revoked}
+            class:share-post={sharedPost}
           >
             {#if showsSender || forwarded}
               <div class="bubble-top" class:forward-only={!showsSender}>
@@ -1739,6 +1746,11 @@
                 title="Go to the original message"
               />
             {/if}
+            {#if msg.metadata?.share_url && !sharedPost}
+              <SharedPostHeader {msg} {caption} />
+            {/if}
+            <div class:post-row={sharedPost} class:post-flat={!sharedPost}>
+            <div class:post-media={sharedPost} class:post-flat={!sharedPost}>
             {#if kind === 'image' || kind === 'sticker' || kind === 'video'}
               {#if media && kind !== 'video'}
                 <button type="button" class="media-open" onclick={() => openLightboxForMessage(msg)} aria-label="View {mediaIconLabel(kind)}">
@@ -1778,6 +1790,8 @@
                   <span class="dl-badge" class:failed={state === 'failed'}>
                     {#if state === 'downloading'}
                       <span class="dl-spin" aria-hidden="true"></span>
+                    {:else if kind === 'video' && msg.metadata?.share_url}
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z" /></svg>
                     {:else}
                       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M12 4v11m0 0-4-4m4 4 4-4M5 20h14" /></svg>
                     {/if}
@@ -1846,6 +1860,11 @@
                 {/if}
               </div>
             {/if}
+            </div>
+            {#if sharedPost && conversation}
+              <SharedPostPanel {msg} accountId={conversation.account_id} conversationId={conversation.id} />
+            {/if}
+            </div>
             {#if kind && shouldDownloadMedia(kind) && mediaUnavailable(msg) && !media}
               <p class="hint">{typeof msg.metadata?.media_error === 'string' ? msg.metadata.media_error : 'Media download timed out.'}</p>
             {/if}
@@ -3473,6 +3492,48 @@
     justify-content: center;
     flex-shrink: 0;
     transition: background 0.15s ease, transform 0.1s ease, opacity 0.15s ease;
+  }
+
+  /* Shared Instagram posts and reels: the picture fills a phone-shaped card. */
+  .bubble.share-bubble {
+    width: 272px;
+    max-width: 80%;
+  }
+  /* A post or reel: the picture, with its details and actions beside it. */
+  .bubble.share-bubble.share-post {
+    width: 540px;
+    max-width: 92%;
+  }
+  .post-flat {
+    display: contents;
+  }
+  .post-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .post-media {
+    flex: 0 1 250px;
+    min-width: 0;
+  }
+  .share-bubble .media-pending,
+  .share-bubble .video-wrap,
+  .share-bubble .media-open {
+    width: 100%;
+    max-width: 100%;
+  }
+  .share-bubble .media-pending {
+    height: auto;
+    aspect-ratio: 4 / 5;
+  }
+  .share-bubble .msg-media {
+    width: 100%;
+    max-width: 100%;
+    max-height: 420px;
+  }
+  .share-bubble .media-pending .pending-thumb {
+    filter: none;
+    transform: none;
   }
 
   .msg-media.sticker {

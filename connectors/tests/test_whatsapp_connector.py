@@ -906,6 +906,65 @@ class GowaEnvironmentTests(unittest.TestCase):
         self.assertEqual(self._start({"GOMEMLIMIT": "128MiB"})["GOMEMLIMIT"], "128MiB")
 
 
+class ViewOnceTests(unittest.TestCase):
+    """GOWA only logs that a view once message arrived; the connector turns that into a message."""
+
+    NODE = (
+        b'12:00:00.000 [Client-acc-a/Recv DEBUG] <message from="628111111111@s.whatsapp.net" '
+        b'id="ABC1" notify="Dana" t="1740823200" type="media"><unavailable type="view_once"/></message>\n'
+    )
+    WARN = (
+        b'12:00:00.001\x1b[33m [Client-acc-a WARN] Unavailable message ABC1 from '
+        b'628111111111@s.whatsapp.net (type: "view_once")\x1b[0m\n'
+    )
+
+    def test_the_log_lines_make_one_note(self):
+        watcher = wa.ViewOnceWatcher()
+        self.assertIsNone(watcher.feed(self.NODE))
+        note = watcher.feed(self.WARN)
+        self.assertEqual((note["device"], note["id"], note["chat"]), ("acc-a", "ABC1", PHONE))
+        self.assertEqual(note["node"]["t"], "1740823200")
+
+    def test_a_group_line_names_sender_and_chat(self):
+        note = wa.ViewOnceWatcher().feed(
+            b'12:00:00.001 [Client WARN] Unavailable message G1 from '
+            b'628111111111:7@s.whatsapp.net in 1203@g.us (type: "view_once")\n'
+        )
+        self.assertIsNone(note["device"])
+        self.assertEqual((note["sender"], note["chat"]), (PHONE, "1203@g.us"))
+
+    def test_other_lines_are_ignored(self):
+        watcher = wa.ViewOnceWatcher()
+        for line in (
+            b'[Client-acc-a WARN] Unavailable message X from 1@s.whatsapp.net (type: "")\n',
+            b'[Client-acc-a/Recv DEBUG] <props view_once_read="1"/>\n',
+        ):
+            self.assertIsNone(watcher.feed(line))
+
+    def test_a_note_becomes_an_incoming_message(self):
+        session = wa.WhatsAppSession("acc-a")
+        session._self_jid = SELF_A
+        session._contacts_loaded = True
+        watcher = wa.ViewOnceWatcher()
+        watcher.feed(self.NODE)
+        note = watcher.feed(self.WARN)
+        events: list[tuple[str, dict]] = []
+        with mock.patch.object(session, "_emit", lambda event, payload: events.append((event, payload))):
+            session.emit_view_once(note)
+        received = [p["message"] for e, p in events if e == "message.received"]
+        self.assertEqual(len(received), 1)
+        self.assertEqual(received[0]["text"], wa.VIEW_ONCE_TEXT)
+        self.assertEqual(received[0]["id"], "ABC1")
+        self.assertTrue(received[0]["timestamp"].startswith("2025-03-01T10:00:00"))
+
+    def test_debug_lines_are_not_written_to_the_log(self):
+        stream = io.BytesIO(b'time="x" level=debug msg="secret"\ntime="x" level=error msg="bad"\n')
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "gowa.log"
+            wa._keep_gowa_stderr(stream, path)
+            self.assertEqual(path.read_bytes(), b'time="x" level=error msg="bad"\n')
+
+
 class ChatSettingsTests(unittest.TestCase):
     def test_filtered_to_own_jid(self):
         with tempfile.TemporaryDirectory() as d:

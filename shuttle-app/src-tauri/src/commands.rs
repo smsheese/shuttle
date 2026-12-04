@@ -1,3 +1,4 @@
+use crate::calendar::{CalendarService, CalendarStore, KeyringCredentials};
 use crate::components::ComponentManager;
 use crate::config::{AppConfig, ConfigStore};
 use crate::connectors::{AppEvent, ConnectorManager};
@@ -29,6 +30,7 @@ pub struct AppState {
     pub config: Arc<ConfigStore>,
     pub telemetry: Arc<TelemetryManager>,
     pub updates: Arc<UpdateManager>,
+    pub calendar: Arc<CalendarService>,
 }
 
 #[tauri::command]
@@ -136,10 +138,43 @@ pub fn create_account(
         .db
         .create_account(&connector_id, &name)
         .map_err(|e| e.to_string())?;
+    // Kept only once the login succeeds: see `discard_pending_account`.
+    let account = state
+        .db
+        .mark_setup_pending(&account.id)
+        .map_err(|e| e.to_string())?;
     let mut props = serde_json::Map::new();
     props.insert("connector_type".into(), serde_json::json!(connector_id));
     state.telemetry.track("account_add_completed", props);
     Ok(account)
+}
+
+/// Drops an account whose login never succeeded (setup cancelled or failed). An account that
+/// has logged in before is never touched. Returns whether anything was removed.
+#[tauri::command]
+pub fn discard_pending_account(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<bool, String> {
+    let Ok(account) = state.db.get_account(&account_id) else {
+        return Ok(false);
+    };
+    if account
+        .metadata
+        .get(crate::db::SETUP_PENDING)
+        .and_then(|v| v.as_bool())
+        != Some(true)
+    {
+        return Ok(false);
+    }
+    state
+        .connectors
+        .wipe_account(&account_id, &account.connector_id);
+    state
+        .db
+        .delete_account(&account_id)
+        .map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 #[tauri::command]
@@ -208,6 +243,7 @@ pub fn list_conversations(
     account_id: Option<String>,
     workspace_id: Option<String>,
     priority_group: Option<String>,
+    folder_id: Option<String>,
     archived_only: Option<bool>,
     offset: Option<i64>,
     limit: Option<i64>,
@@ -215,10 +251,11 @@ pub fn list_conversations(
     let started = std::time::Instant::now();
     let result = state
         .db
-        .list_conversations(
+        .list_conversations_in(
             account_id.as_deref(),
             workspace_id.as_deref(),
             priority_group.as_deref(),
+            folder_id.as_deref(),
             archived_only.unwrap_or(false),
             offset.unwrap_or(0),
             limit.unwrap_or(30),
@@ -234,14 +271,16 @@ pub fn count_conversations(
     account_id: Option<String>,
     workspace_id: Option<String>,
     priority_group: Option<String>,
+    folder_id: Option<String>,
     archived_only: Option<bool>,
 ) -> Result<i64, String> {
     state
         .db
-        .count_conversations(
+        .count_conversations_in(
             account_id.as_deref(),
             workspace_id.as_deref(),
             priority_group.as_deref(),
+            folder_id.as_deref(),
             archived_only.unwrap_or(false),
         )
         .map_err(|e| e.to_string())
@@ -503,6 +542,25 @@ pub fn download_message_media(
         &conversation_id,
         &message_id,
         auto.unwrap_or(false),
+    )
+}
+
+/// Read or act on a shared post; the result arrives as a `media.social` event.
+#[tauri::command]
+pub fn media_social(
+    state: State<'_, AppState>,
+    account_id: String,
+    conversation_id: String,
+    message_id: String,
+    op: serde_json::Value,
+    request_id: String,
+) -> Result<(), String> {
+    state.connectors.media_social(
+        &account_id,
+        &conversation_id,
+        &message_id,
+        op,
+        &request_id,
     )
 }
 
@@ -1006,9 +1064,16 @@ pub async fn connect_account(
         return Err("Account is disabled".into());
     }
 
-    let incoming = credentials.unwrap_or(serde_json::json!({}));
+    let mut incoming = credentials.unwrap_or(serde_json::json!({}));
+    // "Log in again" applies to this start only; stored, it would force a new login every time.
+    let fresh_login = incoming
+        .as_object_mut()
+        .and_then(|o| o.remove("fresh_login"));
     crate::secrets::save(state.connectors.data_dir(), &account_id, &incoming)?;
-    let merged = crate::secrets::load(state.connectors.data_dir(), &account_id);
+    let mut merged = crate::secrets::load(state.connectors.data_dir(), &account_id);
+    if let (Some(fresh), Some(map)) = (fresh_login, merged.as_object_mut()) {
+        map.insert("fresh_login".into(), fresh);
+    }
 
     state
         .db
@@ -1591,6 +1656,36 @@ fn spawn_scheduled_message_loop(
     });
 }
 
+fn start_calendar(app: AppHandle, data_dir: &Path) -> Arc<CalendarService> {
+    // A damaged calendar cache must not keep the messages from opening.
+    let store = CalendarStore::open(data_dir).unwrap_or_else(|e| {
+        tracing::error!("open calendar database, using a temporary one: {e}");
+        CalendarStore::in_memory().expect("Failed to create calendar database")
+    });
+    let events = app.clone();
+    let service = Arc::new(CalendarService::new(
+        store,
+        Box::new(KeyringCredentials {
+            data_dir: data_dir.to_path_buf(),
+        }),
+        Box::new(move |account_id| {
+            let _ = events.emit(
+                "shuttle-event",
+                AppEvent {
+                    kind: "calendar.changed".into(),
+                    payload: serde_json::json!({ "calendar_account_id": account_id }),
+                },
+            );
+        }),
+    ));
+    tauri::async_runtime::spawn(service.clone().run(move || {
+        app.get_webview_window("main")
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(false)
+    }));
+    service
+}
+
 pub fn init_state(app: &AppHandle) -> AppState {
     let data_dir = dirs::data_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
@@ -1631,6 +1726,13 @@ pub fn init_state(app: &AppHandle) -> AppState {
     spawn_reminder_loop(app.clone(), db.clone());
     spawn_scheduled_message_loop(app.clone(), db.clone(), connectors.clone());
     spawn_media_cleanup_loop(app.clone(), db.clone(), config.clone());
+    let calendar = start_calendar(app.clone(), &data_dir);
+    tauri::async_runtime::spawn(crate::calendar::alerts::run(
+        app.clone(),
+        db.clone(),
+        config.clone(),
+        calendar.clone(),
+    ));
     connectors.spawn_sleep_loop();
     connectors.resume_saved_accounts();
 
@@ -1646,6 +1748,7 @@ pub fn init_state(app: &AppHandle) -> AppState {
         config,
         telemetry,
         updates: Arc::new(UpdateManager::new(cache_dir)),
+        calendar,
     }
 }
 

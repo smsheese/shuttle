@@ -142,6 +142,7 @@ pub fn migrate_catalog(conn: &Connection) -> rusqlite::Result<()> {
     add_column(conn, "chat_todos", "message_snippet TEXT")?;
     migrate_org_defaults(conn)?;
     super::notes::migrate_catalog(conn)?;
+    super::planner::migrate_catalog(conn)?;
     Ok(())
 }
 
@@ -226,6 +227,10 @@ pub fn migrate_inbox(conn: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_messages_conv_epoch ON messages(conversation_id, unixepoch(timestamp, 'subsec') DESC, id);
         CREATE INDEX IF NOT EXISTS idx_conversations_account ON conversations(account_id, last_message_at DESC);
         CREATE INDEX IF NOT EXISTS idx_conversations_unread ON conversations(unread_count) WHERE unread_count > 0;
+        -- Looking a chat up by an alias parses the metadata of every row it has to consider.
+        -- Only rows that list aliases are worth considering; without this index an account with
+        -- 24k chats spent over a second on each chat it had not stored yet.
+        CREATE INDEX IF NOT EXISTS idx_conversations_aliased ON conversations(account_id) WHERE json_extract(metadata, '$.alt_remote_ids') IS NOT NULL;
         CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_remote ON messages(conversation_id, remote_id) WHERE remote_id IS NOT NULL;
 
         -- One row per (message, reactor): a new reaction replaces the old one, an empty emoji

@@ -150,7 +150,10 @@ function looksLikeGarbage(value: string): boolean {
 export function captionText(msg: Message): string {
   const kind = mediaKindFromMessage(msg);
   if (kind === 'sticker') return '';
-  const body = (msg.body || '').trim();
+  let body = (msg.body || '').trim();
+  // A shared post or reel has its own header and "Open on Instagram"; its permalink is noise.
+  const shared = msg.metadata?.share_url;
+  if (typeof shared === 'string' && shared) body = body.replace(shared, '').trim();
   if (!body) return '';
   if (looksLikeJid(body) || looksLikeGarbage(body)) return '';
   if (!kind) return body;

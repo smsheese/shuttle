@@ -385,6 +385,10 @@ pub struct ConnectorInfo {
     pub capabilities: Vec<String>,
     /// What can be done to a message that is already on the network.
     pub actions: MessageActions,
+    /// The login needs an app API key the person must type in because this build has none built in
+    /// (Telegram's `api_id` / `api_hash`).
+    #[serde(default)]
+    pub needs_api_keys: bool,
 }
 
 /// Message actions one network supports. The UI only offers what is listed here; the core

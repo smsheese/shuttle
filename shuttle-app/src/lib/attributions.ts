@@ -61,6 +61,12 @@ export const ATTRIBUTION_SECTIONS: AttributionSection[] = [
         url: 'https://github.com/mourner/suncalc',
       },
       {
+        name: 'qrcode-generator',
+        role: 'Draws the Telegram login QR code',
+        license: 'MIT',
+        url: 'https://github.com/kazuhikoarase/qrcode-generator',
+      },
+      {
         name: 'Rust ecosystem',
         role: 'Core app (rusqlite, tokio, serde, keyring, age, notify-rust, …)',
         license: 'MIT, Apache-2.0, BSD, ISC, Zlib, MPL-2.0 and others (per crate)',

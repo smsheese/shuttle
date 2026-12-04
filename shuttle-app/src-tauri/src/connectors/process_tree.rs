@@ -8,7 +8,25 @@ pub fn init() {
     init_windows_job();
 }
 
+/// Windows `CREATE_NO_WINDOW`: Shuttle is a GUI-subsystem app, so a console child (python,
+/// tasklist, powershell, taskkill, GOWA) would otherwise flash its own console window.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Keep a spawned helper from opening a console window. No-op on Linux and macOS.
+pub fn hide_console(command: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 pub fn prepare_connector_command(command: &mut Command) {
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+
     // Do not use kill_on_drop: tokio requires a runtime on drop, but hibernation/quit
     // stops sidecars from the main thread and sleep loop via sync kill_process().
 

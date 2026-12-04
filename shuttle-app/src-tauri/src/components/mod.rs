@@ -328,8 +328,22 @@ impl ComponentManager {
         }
     }
 
+    /// Every component of the network is already here, so it can start without the manifest:
+    /// offline, or when this version's components are not published.
+    fn nothing_to_install(&self, connector_id: &str) -> bool {
+        let ids = Self::connector_component_ids(connector_id);
+        !ids.is_empty()
+            && ids.into_iter().all(|id| {
+                if id == "python-runtime" {
+                    self.python_runtime_ready() || detect_system_python().is_some()
+                } else {
+                    self.registry.lock().is_installed(id) || dev_component_exists(id)
+                }
+            })
+    }
+
     pub fn ensure_connector_installed(&self, connector_id: &str) -> Result<(), String> {
-        if dev_has_connector(connector_id) {
+        if dev_has_connector(connector_id) || self.nothing_to_install(connector_id) {
             return Ok(());
         }
         // Several accounts on one network start together; let one of them download, the rest then
@@ -351,7 +365,7 @@ impl ComponentManager {
     }
 
     pub async fn ensure_connector_installed_async(&self, connector_id: &str) -> Result<(), String> {
-        if dev_has_connector(connector_id) {
+        if dev_has_connector(connector_id) || self.nothing_to_install(connector_id) {
             return Ok(());
         }
         let requirements = self.resolve_requirements(connector_id)?;
@@ -680,6 +694,11 @@ impl ComponentManager {
 
     pub fn connector_script(&self, connector_id: &str) -> Result<PathBuf, String> {
         let script_name = format!("{connector_id}-connector.py");
+        // `tauri dev` runs the repo's connectors, even beside scripts an installed build downloaded.
+        let dev = dev_path(&[&script_name]);
+        if cfg!(all(debug_assertions, not(test))) && dev.exists() {
+            return Ok(dev);
+        }
         let managed = self.scripts_dir().join(&script_name);
         if managed.exists() {
             return Ok(managed);
@@ -693,7 +712,6 @@ impl ComponentManager {
                 return Ok(path);
             }
         }
-        let dev = dev_path(&[&script_name]);
         if dev.exists() {
             return Ok(dev);
         }
@@ -953,6 +971,32 @@ mod tests {
             .unwrap();
         assert!(telegram.installed);
         assert!(telegram.version.is_none());
+    }
+
+    #[test]
+    fn installed_components_start_without_a_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let ids = ComponentManager::connector_component_ids("whatsapp");
+        for (n, id) in ids.iter().enumerate() {
+            write_registry(dir.path(), id, Some("0.1.0"), &dir.path().join(format!("part{n}")));
+            // `write_registry` replaces the file, so collect the entries as they are written.
+            let registry = dir.path().join("components").join("installed.json");
+            std::fs::copy(&registry, dir.path().join(format!("entry{n}.json"))).unwrap();
+        }
+        let mut merged = serde_json::json!({ "components": {} });
+        for n in 0..ids.len() {
+            let raw = std::fs::read_to_string(dir.path().join(format!("entry{n}.json"))).unwrap();
+            let entry: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            for (key, value) in entry["components"].as_object().unwrap() {
+                merged["components"][key] = value.clone();
+            }
+        }
+        std::fs::write(
+            dir.path().join("components").join("installed.json"),
+            merged.to_string(),
+        )
+        .unwrap();
+        assert!(manager(dir.path()).nothing_to_install("whatsapp"));
     }
 
     #[test]

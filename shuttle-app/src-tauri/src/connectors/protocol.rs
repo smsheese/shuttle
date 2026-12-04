@@ -133,6 +133,15 @@ pub enum ConnectorRequest {
         conversation_id: String,
         message_id: String,
     },
+    /// Read or act on the shared post behind a message (counts, like, save, comments, share).
+    /// The connector answers with a `media.social` event carrying the same `request_id`.
+    MediaSocial {
+        account_id: String,
+        conversation_id: String,
+        message_id: String,
+        op: serde_json::Value,
+        request_id: String,
+    },
     DownloadStatusMedia {
         account_id: String,
         message_id: String,

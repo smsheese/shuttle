@@ -83,6 +83,7 @@
   }
 
   function senderAvatar(item: StatusItem): string | null {
+    if (item.avatar_url) return item.avatar_url;
     const conv = conversations.find((c) => c.remote_id === item.sender_id && (!item.account_id || c.account_id === item.account_id));
     return conv ? conversationAvatar(conv) : null;
   }

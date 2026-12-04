@@ -58,7 +58,14 @@
 
   let cardsEl = $state<HTMLDivElement | undefined>();
 
+  const isStory = (item: StatusItem) =>
+    accounts.find((a) => a.id === item.account_id)?.connector_id === 'instagram';
+  const heading = $derived(
+    statuses.every(isStory) ? 'Stories' : statuses.some(isStory) ? 'Status & stories' : 'Status'
+  );
+
   function senderAvatar(item: StatusItem): string | null {
+    if (item.avatar_url) return item.avatar_url;
     const conv = conversations.find(
       (c) => c.remote_id === item.sender_id && (!item.account_id || c.account_id === item.account_id)
     );
@@ -93,8 +100,8 @@
 
     {#if statuses.length > 0}
       <section class="block" aria-labelledby="updates-status-h">
-        <h2 id="updates-status-h">Status</h2>
-        <div class="cards" bind:this={cardsEl} role="group" aria-label="Status updates" onwheel={onCardsWheel}>
+        <h2 id="updates-status-h">{heading}</h2>
+        <div class="cards" bind:this={cardsEl} role="group" aria-label="{heading} updates" onwheel={onCardsWheel}>
           {#each statuses as item (`${item.account_id ?? ''}:${item.sender_id}`)}
             {@const thumb = statusThumb?.(item) ?? null}
             {@const avatar = senderAvatar(item)}
@@ -120,7 +127,7 @@
               {#if (item.count ?? 0) > 1}
                 <span class="card-count">{item.count}</span>
               {/if}
-              <span class="card-name" use:marquee><span>{item.from_me ? 'My status' : item.sender_name}</span></span>
+              <span class="card-name" use:marquee><span>{item.from_me ? (isStory(item) ? 'Your story' : 'My status') : item.sender_name}</span></span>
             </button>
           {/each}
         </div>

@@ -10,11 +10,11 @@
     onadd: () => void;
     unreadTotal: number;
     unreadCounts?: Record<string, number>;
-    mobileTab?: 'inbox' | 'settings';
+    mobileTab?: 'inbox' | 'calendar' | 'settings';
     settingsActive?: boolean;
     /** A newer release exists: show a dot with an up arrow on the settings button. */
     updateAvailable?: boolean;
-    ontabchange?: (tab: 'inbox' | 'settings') => void;
+    ontabchange?: (tab: 'inbox' | 'calendar' | 'settings') => void;
     onsettings?: () => void;
     onaccountmenu?: (account: Account, x: number, y: number) => void;
   }
@@ -72,7 +72,7 @@
 
     <button
       class="nav-item all-chats"
-      class:active={selected === null}
+      class:active={selected === null && mobileTab !== 'calendar'}
       onclick={() => onselect(null)}
       title="All Chats"
       aria-label="All Chats"
@@ -84,6 +84,20 @@
       {#if unreadTotal > 0}
         <span class="badge">{unreadTotal > 99 ? '99+' : unreadTotal}</span>
       {/if}
+    </button>
+
+    <button
+      type="button"
+      class="nav-item calendar"
+      class:active={mobileTab === 'calendar'}
+      onclick={() => ontabchange?.('calendar')}
+      title="Calendar"
+      aria-label="Calendar"
+      aria-current={mobileTab === 'calendar' ? 'page' : undefined}
+    >
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+        <rect x="3" y="4.5" width="18" height="16.5" rx="2"/><path d="M3 10h18M8 2.5v4M16 2.5v4"/>
+      </svg>
     </button>
 
     <div class="divider" role="separator"></div>
@@ -176,6 +190,18 @@
         <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
       </svg>
       <span class="tab-label">Inbox</span>
+    </button>
+    <button
+      class="tab-item"
+      class:active={mobileTab === 'calendar'}
+      onclick={() => ontabchange?.('calendar')}
+      aria-label="Calendar"
+      aria-current={mobileTab === 'calendar' ? 'page' : undefined}
+    >
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true">
+        <rect x="3" y="4.5" width="18" height="16.5" rx="2"/><path d="M3 10h18M8 2.5v4M16 2.5v4"/>
+      </svg>
+      <span class="tab-label">Calendar</span>
     </button>
     <button
       class="tab-item"

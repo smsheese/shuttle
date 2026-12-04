@@ -66,6 +66,10 @@ export interface StatusItem {
   from_me?: boolean;
   count?: number;
   posts?: StatusPost[];
+  /** Cached author picture, for authors who are not a loaded chat (Instagram stories). */
+  avatar_path?: string | null;
+  /** `avatar_path` resolved by the page into something the webview can draw. */
+  avatar_url?: string | null;
 }
 
 export interface Conversation {
@@ -272,6 +276,8 @@ export interface ConnectorInfo {
   capabilities: string[];
   /** What can be done to a message that is already on the network. */
   actions: MessageActions;
+  /** The person must type in the app's API key (Telegram) because this build has none built in. */
+  needs_api_keys?: boolean;
 }
 
 /** Message actions one network supports. The core enforces the same rules. */

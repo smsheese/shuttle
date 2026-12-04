@@ -23,6 +23,7 @@
     createWorkspace,
     createForwardRule,
     deleteAccount,
+  discardPendingAccount,
     deleteForwardRule,
     deletePriorityGroup,
     deleteScheduledMessage,
@@ -96,11 +97,14 @@
   import QuickSwitch from '$lib/components/QuickSwitch.svelte';
   import SettingsPanel from '$lib/components/SettingsPanel.svelte';
   import Sidebar from '$lib/components/Sidebar.svelte';
+  import CalendarView from '$lib/components/calendar/CalendarView.svelte';
+  import { calendarConversation } from '$lib/calendar/api';
   import StatusViewer from '$lib/components/StatusViewer.svelte';
   import ThreadView from '$lib/components/ThreadView.svelte';
   import { isTauri } from '$lib/mock';
   import UpdateNotice from '$lib/components/UpdateNotice.svelte';
   import UpdatesHome from '$lib/components/UpdatesHome.svelte';
+  import { RELOGIN_EVENT } from '$lib/relogin';
   import { isModKey, isTypingTarget } from '$lib/shortcuts';
   import { normalizeRichText } from '$lib/richText';
   import { captionText, isDownloadableMedia, resolveThumbUrl } from '$lib/messageMedia';
@@ -235,6 +239,8 @@
   let showArchived = $state(false);
   let selectedWorkspace = $state<string | null>(null);
   let selectedPriority = $state<string | null>(null);
+  /** Telegram folder shown in the chat list (null = every chat). */
+  let selectedFolderId = $state<string | null>(null);
   let searchQuery = $state('');
   // Channels (WhatsApp newsletters) live in the Updates home instead of the chat list.
   const channelConversations = $derived(
@@ -270,10 +276,14 @@
   let sendError = $state<string | null>(null);
   let qrData = $state<string | null>(null);
   let authMethod = $state<string | null>(null);
+  /** Text to draw as a QR code (Telegram login link); changes about every 30 s. */
+  let qrLink = $state<string | null>(null);
   let authMessage = $state<string | null>(null);
   let pendingAccountId = $state<string | null>(null);
+  /** Set while an existing account is being logged in again (not added). */
+  let relogin = $state<{ accountId: string; connectorId: string; name: string } | null>(null);
   let mobileView = $state<'list' | 'thread'>('list');
-  let mobileTab = $state<'inbox' | 'settings'>('inbox');
+  let mobileTab = $state<'inbox' | 'calendar' | 'settings'>('inbox');
   // Newer release found by the launch check or the 6-hourly check. The popover opens only for
   // the launch check; a later find while the app runs shows just the dot on the settings button.
   let availableUpdate = $state<UpdateCheck | null>(null);
@@ -320,6 +330,9 @@
 
   const setupOnly = $derived(page.url.searchParams.get('setup') === '1');
   const settingsOpen = $derived(mobileTab === 'settings');
+  const calendarOpen = $derived(mobileTab === 'calendar');
+  /** Settings or the calendar takes the whole area beside the rail. */
+  const chatsHidden = $derived(settingsOpen || calendarOpen);
   const showWorkspaceFilter = $derived(workspaces.some((w) => !w.builtin));
   const showPriorityFilter = $derived(priorityGroups.length > 0);
   /**
@@ -334,6 +347,36 @@
   const extrasTop = $derived(narrowWidth && panelOpen);
 
   /** Prefer stored account avatar; fall back to “(You)” / identity chat photo. */
+  /** The selected account when it needs a new login (session ended or never finished). */
+  const signedOutAccount = $derived.by(() => {
+    const account = accounts.find((a) => a.id === selectedAccountId);
+    if (!account || account.disabled) return null;
+    return ['awaiting_auth', 'disconnected', 'error'].includes(account.status) ? account : null;
+  });
+  /** Folders of the selected Telegram account, for the row above its chat list. */
+  const accountFolders = $derived.by(() => {
+    const account = accounts.find((a) => a.id === selectedAccountId);
+    const raw = account?.metadata?.folders;
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((f): f is { id: string; title: string } => !!f && typeof f.id === 'string' && typeof f.title === 'string')
+      .map((f) => ({ id: f.id, title: f.title }));
+  });
+
+  // A folder that was deleted (or belongs to another account) no longer filters the list.
+  $effect(() => {
+    if (selectedFolderId && !accountFolders.some((f) => f.id === selectedFolderId)) {
+      selectedFolderId = null;
+      void reloadConversationList();
+    }
+  });
+
+  async function selectFolder(id: string | null) {
+    selectedFolderId = id;
+    listFocusId = null;
+    await reloadConversationList();
+  }
+
   const accountsForRail = $derived(
     accounts.map((account) => {
       const existing = account.metadata?.avatar_data;
@@ -411,6 +454,14 @@
     for (const item of items) {
       const acct = item.account_id ?? accountId;
       if (!acct) continue;
+      if (item.avatar_path) {
+        void resolveStatusThumb(item.avatar_path).then((url) => {
+          if (!url) return;
+          statusFeed = statusFeed.map((s) =>
+            s.account_id === acct && s.sender_id === item.sender_id ? { ...s, avatar_url: url } : s
+          );
+        });
+      }
       for (const post of item.posts ?? []) {
         if (!post.id) continue;
         const key = statusMediaKey(acct, post.id);
@@ -446,6 +497,10 @@
     if (selectedAccountId && conv.account_id !== selectedAccountId) return false;
     if (selectedWorkspace && (conv.workspace_id ?? null) !== selectedWorkspace) return false;
     if (selectedPriority && (conv.priority_group ?? null) !== selectedPriority) return false;
+    if (selectedFolderId) {
+      const ids = conv.metadata?.folder_ids;
+      if (!Array.isArray(ids) || !ids.includes(selectedFolderId)) return false;
+    }
     return true;
   }
 
@@ -455,12 +510,21 @@
       .sort(compareConversations);
   }
 
+  /**
+   * A chat that sorts after everything loaded, while more pages exist, belongs to a later page.
+   * Adding it would grow the list without end while a large account syncs older chats.
+   */
+  function belowLoadedPages(conv: Conversation): boolean {
+    const last = conversations.at(-1);
+    return listHasMore && !!last && compareConversations(conv, last) > 0;
+  }
+
   function patchConversation(conv: Conversation) {
     const idx = conversations.findIndex((c) => c.id === conv.id);
     let next: Conversation[];
     if (idx >= 0) {
       next = conversations.map((c, i) => (i === idx ? conv : c));
-    } else if (conversationVisible(conv)) {
+    } else if (conversationVisible(conv) && !belowLoadedPages(conv)) {
       next = [conv, ...conversations];
     } else {
       return;
@@ -532,6 +596,7 @@
       accountId: selectedAccountId ?? undefined,
       workspaceId: selectedWorkspace ?? undefined,
       priorityGroup: selectedPriority ?? undefined,
+      folderId: selectedFolderId ?? undefined,
       archivedOnly: showArchived,
     };
   }
@@ -539,7 +604,7 @@
   /** Identifies what the list shows (account, workspace, priority, archived). */
   function listScopeKey(): string {
     const f = listFilterArgs();
-    return [f.accountId ?? '', f.workspaceId ?? '', f.priorityGroup ?? '', f.archivedOnly ? 'archived' : 'inbox'].join('|');
+    return [f.accountId ?? '', f.workspaceId ?? '', f.priorityGroup ?? '', f.folderId ?? '', f.archivedOnly ? 'archived' : 'inbox'].join('|');
   }
 
   // List loading. `listGeneration` moves on every request and every local change to the list;
@@ -570,13 +635,15 @@
         filters.priorityGroup,
         filters.archivedOnly,
         0,
-        limit
+        limit,
+        filters.folderId
       ),
       countConversations(
         filters.accountId,
         filters.workspaceId,
         filters.priorityGroup,
-        filters.archivedOnly
+        filters.archivedOnly,
+        filters.folderId
       ),
     ]);
     if (gen !== listGeneration || searchQuery) return;
@@ -653,7 +720,8 @@
           filters.priorityGroup,
           filters.archivedOnly,
           listOffset,
-          LIST_PAGE_SIZE
+          LIST_PAGE_SIZE,
+          filters.folderId
         );
         // The list changed while this page loaded, so its offset may be stale: read it again.
         if (gen !== listGeneration) continue;
@@ -871,6 +939,7 @@
 
   async function selectAccount(id: string | null) {
     selectedAccountId = id;
+    selectedFolderId = null;
     selectedConversationId = null;
     listFocusId = null;
     showArchived = false;
@@ -881,7 +950,25 @@
     await refresh();
   }
 
-  function selectMobileTab(tab: 'inbox' | 'settings') {
+  /** From a reminder, scheduled message or todo in the calendar to its chat. */
+  async function openChatFromCalendar(conversationId: string, messageId: string | null) {
+    try {
+      const conv =
+        conversations.find((c) => c.id === conversationId) ??
+        (await calendarConversation(conversationId));
+      mobileTab = 'inbox';
+      await openStartedChat(conv);
+      if (messageId) {
+        await tick();
+        await jumpToMessage(messageId);
+      }
+    } catch (e) {
+      console.error('open chat from calendar failed', e);
+      toast.error('That chat could not be opened');
+    }
+  }
+
+  function selectMobileTab(tab: 'inbox' | 'calendar' | 'settings') {
     mobileTab = tab;
     mobileView = 'list';
     selectedConversationId = null;
@@ -1039,6 +1126,7 @@
     connecting = true;
     setupError = null;
     qrData = null;
+    qrLink = null;
     authMethod = null;
     authMessage = null;
     const account = await createAccount(connectorId, name);
@@ -1047,6 +1135,58 @@
     accounts = await listAccounts();
     try {
       await connectAccount(account.id, credentials);
+    } catch (e) {
+      setupError = e instanceof Error ? e.message : String(e);
+      connecting = false;
+    }
+  }
+
+  /** Setup was cancelled, closed or failed: drop an account whose login never succeeded. */
+  async function discardPendingSetup() {
+    const id = pendingAccountId;
+    const wasRelogin = relogin !== null;
+    pendingAccountId = null;
+    relogin = null;
+    connecting = false;
+    qrData = null;
+    qrLink = null;
+    authMethod = null;
+    authMessage = null;
+    setupError = null;
+    if (!id || wasRelogin) return;
+    try {
+      if (await discardPendingAccount(id)) accounts = await listAccounts();
+    } catch (e) {
+      console.error('discard pending account failed', e);
+    }
+  }
+
+  function startRelogin(account: Account) {
+    relogin = { accountId: account.id, connectorId: account.connector_id, name: account.name };
+    showSetup = true;
+  }
+
+  // Raised by a component deep in a chat whose request needs a new login.
+  $effect(() => {
+    function ask(event: Event) {
+      const account = accounts.find((a) => a.id === (event as CustomEvent<string>).detail);
+      if (account) startRelogin(account);
+    }
+    window.addEventListener(RELOGIN_EVENT, ask);
+    return () => window.removeEventListener(RELOGIN_EVENT, ask);
+  });
+
+  async function handleRelogin(accountId: string, credentials: Record<string, string>) {
+    connecting = true;
+    setupError = null;
+    qrData = null;
+    qrLink = null;
+    authMethod = null;
+    authMessage = null;
+    pendingAccountId = accountId;
+    try {
+      const instagram = accounts.find((a) => a.id === accountId)?.connector_id === 'instagram';
+      await connectAccount(accountId, instagram ? { ...credentials, fresh_login: 'yes' } : credentials);
     } catch (e) {
       setupError = e instanceof Error ? e.message : String(e);
       connecting = false;
@@ -1161,6 +1301,10 @@
       y,
       [
         { id: 'edit', label: 'Edit account' },
+        // Instagram can ask for a new login while the account still shows as connected.
+        ...(!account.disabled && (account.connector_id === 'instagram' || ['awaiting_auth', 'disconnected', 'error'].includes(account.status))
+          ? [{ id: 'relogin', label: 'Log in again' }]
+          : []),
         { id: 'mute', label: account.muted ? 'Unmute account' : 'Mute account' },
         { id: 'disable', label: account.disabled ? 'Enable account' : 'Disable account' },
         ...(account.status === 'sleeping' && !account.disabled
@@ -1177,6 +1321,8 @@
           editingAccount = account;
           editAccountName = account.name;
           editAccountColor = typeof account.metadata?.accent_color === 'string' ? account.metadata.accent_color : CONNECTOR_COLORS[account.connector_id] ?? '#888888';
+        } else if (id === 'relogin') {
+          startRelogin(account);
         } else if (id === 'disable') {
           await handleAccount(account.id, account.disabled ? 'enable' : 'disable');
         } else if (id === 'wake') {
@@ -1583,7 +1729,7 @@
       return;
     }
 
-    if (typing || quickSwitchOpen || settingsOpen || showSetup) return;
+    if (typing || quickSwitchOpen || chatsHidden || showSetup) return;
 
     if (key === '/') {
       e.preventDefault();
@@ -1703,10 +1849,16 @@
     void markAppReady(Math.round(performance.now() - startedAt));
 
     const unsub = onShuttleEvent(async (event) => {
-      if (event.kind === 'auth.required') {
+      // Login prompts only matter for the account being set up or logged in again right now.
+      if (
+        event.kind === 'auth.required' &&
+        pendingAccountId &&
+        (typeof event.payload.account_id !== 'string' || event.payload.account_id === pendingAccountId)
+      ) {
         const data = event.payload.qr_data;
         if (typeof data === 'string' && data.length > 0) qrData = data;
         if (typeof event.payload.method === 'string') authMethod = event.payload.method;
+        if (event.payload.method === 'qr_link' && typeof event.payload.url === 'string') qrLink = event.payload.url;
         authMessage = typeof event.payload.message === 'string' ? event.payload.message : null;
         connecting = true;
       }
@@ -1714,7 +1866,7 @@
         setupError = typeof event.payload.message === 'string' ? event.payload.message : 'Connection failed';
         connecting = false;
       }
-      if (event.kind === 'media.downloaded') {
+      if (event.kind === 'media.downloaded' || event.kind === 'media.social') {
         const msg = event.payload.message as Message | undefined;
         if (msg && selectedConversationId === msg.conversation_id) {
           messages = messages.map((m) => (m.id === msg.id ? msg : m));
@@ -1819,6 +1971,16 @@
           }
         }
       }
+      if (event.kind === 'account.folders') {
+        const accountId = event.payload.account_id;
+        const folders = event.payload.folders;
+        if (typeof accountId === 'string' && Array.isArray(folders)) {
+          accounts = accounts.map((a) => (a.id === accountId ? { ...a, metadata: { ...a.metadata, folders } } : a));
+        }
+      }
+      if (event.kind === 'folder.synced' && selectedFolderId) {
+        if (event.payload.folder_id === selectedFolderId) scheduleInboxReload();
+      }
       if (event.kind === 'account.avatar') {
         const accountId = event.payload.account_id;
         const data = event.payload.avatar_data;
@@ -1910,7 +2072,10 @@
         if (event.kind === 'account.connected' || event.payload.status === 'connected') {
           connecting = false;
           showSetup = false;
+          pendingAccountId = null;
+          relogin = null;
           qrData = null;
+          qrLink = null;
           await refresh();
         }
       }
@@ -1985,7 +2150,7 @@
   </div>
 
   <main class="main" class:mobile-thread={mobileView === 'thread'}>
-    <div class="list-pane" class:hidden-mobile={mobileView === 'thread' || settingsOpen} class:hidden={settingsOpen}>
+    <div class="list-pane" class:hidden-mobile={mobileView === 'thread' || chatsHidden} class:hidden={chatsHidden}>
       <div class="org-filters" class:has-filters={showWorkspaceFilter || showPriorityFilter}>
         {#if showWorkspaceFilter}
           <select
@@ -2016,6 +2181,12 @@
           </select>
         {/if}
       </div>
+      {#if signedOutAccount}
+        <div class="relogin-banner" role="status">
+          <span>{signedOutAccount.name} is signed out.</span>
+          <button type="button" onclick={() => startRelogin(signedOutAccount)}>Log in again</button>
+        </div>
+      {/if}
       <ConversationList
         {conversations}
         {accounts}
@@ -2043,6 +2214,9 @@
         {focusSearchNonce}
         highlightId={listFocusId}
         updates={isPhone && hasUpdates ? updatesHome : undefined}
+        folders={accountFolders}
+        selectedFolderId={selectedFolderId}
+        onfolderselect={selectFolder}
       />
     </div>
 
@@ -2118,7 +2292,13 @@
       />
     </div>
 
-    <div class="thread-pane" class:hidden-mobile={mobileView === 'list' || settingsOpen} class:hidden={settingsOpen} class:extras-top={extrasTop}>
+    {#if calendarOpen}
+      <div class="calendar-pane">
+        <CalendarView onopenchat={openChatFromCalendar} />
+      </div>
+    {/if}
+
+    <div class="thread-pane" class:hidden-mobile={mobileView === 'list' || chatsHidden} class:hidden={chatsHidden} class:extras-top={extrasTop}>
       {#if !selectedConversation && !isPhone && hasUpdates}
         {@render updatesHome()}
       {:else}
@@ -2309,12 +2489,19 @@
   {connectors}
   {connecting}
   {qrData}
+  {qrLink}
   {authMethod}
   {authMessage}
   errorMessage={setupError}
   onclose={() => {
-    if (!setupOnly) showSetup = false;
+    if (!setupOnly) {
+      showSetup = false;
+      void discardPendingSetup();
+    }
   }}
+  oncancel={() => void discardPendingSetup()}
+  {relogin}
+  onrelogin={handleRelogin}
   oncreate={handleCreateAccount}
   onsubmit={handleSubmitAuth}
 />
@@ -2434,6 +2621,38 @@
     border-right: 1px solid var(--border-subtle);
   }
   .settings-pane.visible { display: flex; }
+  .calendar-pane {
+    display: flex;
+    flex: 1 1 0;
+    grid-column: 1 / -1;
+    grid-row: 1;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .relogin-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin: 10px 12px 0;
+    padding: 8px 10px;
+    border-radius: 10px;
+    font-size: 13px;
+    background: color-mix(in srgb, var(--accent, #c8643f) 14%, transparent);
+  }
+  .relogin-banner button {
+    flex-shrink: 0;
+    border: 0;
+    border-radius: 8px;
+    padding: 5px 10px;
+    font: inherit;
+    font-weight: 600;
+    color: #fff;
+    background: var(--accent, #c8643f);
+    cursor: pointer;
+  }
+
   .org-filters {
     display: none;
     gap: 8px;

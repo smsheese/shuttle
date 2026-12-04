@@ -148,7 +148,10 @@ pack_python_deps() {
   "$vpy" -m pip install --disable-pip-version-check --upgrade pip wheel >/dev/null
   "$vpy" -m pip install --disable-pip-version-check "$requirement" -t "$dest" >/dev/null
   local out="$PLATFORM_DIR/python-deps-$name.tar.gz"
-  pack_dir "$dest" "$out"
+  # Pack the contents, not the folder: the app extracts straight into python-deps/<name>.
+  # NOTE: build this with the same Python minor version as the shipped python-runtime, or compiled
+  # wheels (pydantic_core, curl_cffi) fail to import with the bundled interpreter.
+  tar -czf "$out" -C "$dest" .
   add_entry "python:deps:$name" "$out" "$PLATFORM_KEY-python-deps-$name.tar.gz"
 }
 

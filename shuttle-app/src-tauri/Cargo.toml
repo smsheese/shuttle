@@ -1,6 +1,6 @@
 [package]
 name = "shuttle"
-version = "0.7.0"
+version = "0.9.0"
 description = "Local-first unified messaging desktop app"
 authors = ["Sheese Sheikh <https://shee.se>"]
 homepage = "https://shee.se"
@@ -26,7 +26,7 @@ serde_json = "1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
-tokio = { version = "1", features = ["sync", "time", "rt-multi-thread", "macros", "process", "io-util", "fs"] }
+tokio = { version = "1", features = ["sync", "time", "rt-multi-thread", "macros", "process", "io-util", "fs", "net"] }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = "0.3"
@@ -59,6 +59,7 @@ sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   "Win32_System_JobObjects",
+  "Win32_System_Registry",
   "Win32_System_Threading",
 ] }
 # Both are already in the tree through wry; naming them lets permissions.rs answer WebView2's

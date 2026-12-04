@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 mod chat;
 mod notes;
+mod planner;
 mod reactions;
 mod replies;
 mod schema;
@@ -271,7 +272,39 @@ impl Database {
         if n == 0 {
             return Err(DbError::NotFound(id.to_string()));
         }
+        if status == AccountStatus::Connected {
+            // The first successful login ends account setup; from here the account is kept.
+            let metadata: String = conn.query_row(
+                "SELECT metadata FROM accounts WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )?;
+            if let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str(&metadata) {
+                if map.remove(SETUP_PENDING).is_some() {
+                    conn.execute(
+                        "UPDATE accounts SET metadata = ?1 WHERE id = ?2",
+                        params![serde_json::Value::Object(map).to_string(), id],
+                    )?;
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Marks a freshly added account as still being set up. It is dropped if the login never
+    /// succeeds (see `setup_pending_account_ids`).
+    pub fn mark_setup_pending(&self, id: &str) -> Result<Account, DbError> {
+        self.merge_account_metadata(id, &serde_json::json!({ SETUP_PENDING: true }))
+    }
+
+    /// Accounts added but never logged in successfully.
+    pub fn setup_pending_account_ids(&self) -> Result<Vec<String>, DbError> {
+        Ok(self
+            .list_accounts()?
+            .into_iter()
+            .filter(|a| a.metadata.get(SETUP_PENDING).and_then(|v| v.as_bool()) == Some(true))
+            .map(|a| a.id)
+            .collect())
     }
 
     pub fn update_account_identity(&self, id: &str, identity: &str) -> Result<(), DbError> {
@@ -1046,7 +1079,7 @@ impl Database {
             }
             let inbox = self.inbox(&account.id)?;
             let count: i64 = inbox.conn.lock().query_row(
-                &format!("SELECT COALESCE(SUM(unread_count), 0) FROM conversations WHERE archived = 0 AND muted = 0 AND {BADGE_COUNTS}"),
+                &format!("SELECT COALESCE(SUM(unread_count), 0) FROM conversations WHERE unread_count > 0 AND archived = 0 AND muted = 0 AND {BADGE_COUNTS}"),
                 [],
                 |r| r.get(0),
             )?;
@@ -1071,7 +1104,7 @@ impl Database {
         for account in self.list_accounts()? {
             let inbox = self.inbox(&account.id)?;
             let count = inbox.conn.lock().query_row(
-                &format!("SELECT COALESCE(SUM(unread_count), 0) FROM conversations WHERE archived = 0 AND {BADGE_COUNTS}"),
+                &format!("SELECT COALESCE(SUM(unread_count), 0) FROM conversations WHERE unread_count > 0 AND archived = 0 AND {BADGE_COUNTS}"),
                 [],
                 |r| r.get(0),
             )?;
@@ -2263,7 +2296,29 @@ pub fn message_preview(body: &str, metadata: &serde_json::Value) -> String {
         .get("media_type")
         .and_then(|v| v.as_str())
         .map(|s| s.to_lowercase());
-    let text = body.trim();
+    let mut text = body.trim().to_string();
+    // A shared post or reel carries its permalink in the body; the preview names it instead.
+    if let Some(url) = metadata
+        .get("share_url")
+        .and_then(|v| v.as_str())
+        .filter(|u| !u.is_empty())
+    {
+        text = text.replace(url, "").trim().to_string();
+        if text.is_empty() {
+            let kind = metadata.get("share_kind").and_then(|v| v.as_str());
+            let label = match kind {
+                Some("reel") => "🎬 Reel",
+                Some("video") => "🎬 Video",
+                Some("story") => "Story",
+                _ => "📷 Post",
+            };
+            return match metadata.get("share_author").and_then(|v| v.as_str()) {
+                Some(author) if !author.is_empty() => format!("{label} from @{author}"),
+                _ => label.to_string(),
+            };
+        }
+    }
+    let text = text.as_str();
     if let Some(media) = media_type {
         let label = match media.as_str() {
             "image" | "photo" => "📷 Photo",
@@ -2375,6 +2430,9 @@ fn parse_account_status(s: &str) -> AccountStatus {
         _ => AccountStatus::Disconnected,
     }
 }
+
+/// Account metadata key: set while a new account's login has not succeeded yet.
+pub const SETUP_PENDING: &str = "setup_pending";
 
 fn account_status_str(s: &AccountStatus) -> &'static str {
     match s {

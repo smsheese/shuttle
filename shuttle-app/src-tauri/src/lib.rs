@@ -1,3 +1,4 @@
+mod calendar;
 mod clipboard;
 mod commands;
 mod components;
@@ -87,6 +88,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let state = init_state(app.handle());
+            notifications::register_app_identity(state.db.data_dir());
             // Downloads live in the app-private cache; older builds wrote to Documents, and
             // those files stay viewable.
             let cache = media_store::media_cache_root(state.db.data_dir());
@@ -141,6 +143,7 @@ pub fn run() {
             commands::list_connectors,
             commands::create_account,
             commands::delete_account,
+            commands::discard_pending_account,
             commands::update_account,
             commands::list_conversations,
             commands::count_conversations,
@@ -150,6 +153,7 @@ pub fn run() {
             commands::create_group,
             commands::download_message_media,
             commands::download_status_media,
+            commands::media_social,
             commands::read_message_media,
             commands::save_media_file,
             commands::copy_media_to_clipboard,
@@ -219,6 +223,22 @@ pub fn run() {
             commands::telemetry_performance,
             commands::telemetry_set_foreground,
             commands::telemetry_installation_id,
+            calendar::commands::calendar_setup,
+            calendar::commands::calendar_accounts,
+            calendar::commands::calendar_connect_google,
+            calendar::commands::calendar_cancel_connect,
+            calendar::commands::calendar_update_account,
+            calendar::commands::calendar_remove_account,
+            calendar::commands::calendar_set_prefs,
+            calendar::commands::calendar_sync_now,
+            calendar::commands::calendar_set_view_open,
+            calendar::commands::calendar_items,
+            calendar::commands::calendar_event,
+            calendar::commands::calendar_conversation,
+            calendar::commands::calendar_entry,
+            calendar::commands::calendar_save_entry,
+            calendar::commands::calendar_delete_entry,
+            calendar::commands::calendar_mark_done,
             commands::wake_account,
             commands::set_active_account,
             commands::fetch_tweakcn_theme,

@@ -12,6 +12,7 @@ Shuttle aims to be the **no-thought answer** for low resource use: fast and resp
 - **Native notifications** with quiet hours and per-account / per-chat mute; read receipts off until you opt in
 - **Organization** — workspaces, priority groups, per-chat notes (optionally with a timer or alarm), and todos that can quote a message
 - **Routing** — forward between chats or accounts, delayed send, scheduled messages
+- **Calendar** — Week, Month and Agenda views; add events, tasks and repeating reminders locally or into Google calendars from several accounts, next to your chat reminders, scheduled messages and todos ([details](docs/calendar.md))
 - **Themes** — system light/dark, bundled presets, or pasted CSS
 - **Daily-driver chrome** — system tray (close-to-tray), Ctrl/Cmd+K quick switch, keyboard shortcuts
 - **Account sleep** — idle connectors hibernate after a few minutes; wake when you open that account (distinct from disable)
@@ -31,7 +32,7 @@ Sidecars are Python processes over a newline-delimited JSON protocol — **one p
 | Network | Integrator | Auth | Notes |
 | --- | --- | --- | --- |
 | WhatsApp | [GOWA](https://github.com/aldinokemal/go-whatsapp-web-multidevice) (local, `127.0.0.1`) | QR | MIT; uses [whatsmeow](https://github.com/tulir/whatsmeow) (MPL-2.0) |
-| Telegram | [TDLib](https://github.com/tdlib/td) `tdjson` | Phone + code | Official client library (BSL-1.0). You supply your own `api_id` / `api_hash` |
+| Telegram | [TDLib](https://github.com/tdlib/td) `tdjson` | QR code, or phone + code | Official client library (BSL-1.0). You supply your own `api_id` / `api_hash` |
 | Signal | [signal-cli](https://github.com/AsamK/signal-cli) JSON-RPC | Phone | Unofficial. **GPL-3.0**; downloaded on demand (~350 MB) |
 | Messenger | [fbchat](https://github.com/fbchat-dev/fbchat) | Email + password | Unofficial private API (BSD-3-Clause) |
 | Instagram | [instagrapi](https://github.com/subzeroid/instagrapi) | Username + password | Unofficial private API (MIT) |
@@ -157,6 +158,7 @@ Desktop notifications use D-Bus (`notify-rust`). Cinnamon / GNOME / KDE already 
 | [docs/overview.md](docs/overview.md) | Architecture and principles |
 | [docs/core.md](docs/core.md) | Protocol, data model, Tauri commands |
 | [docs/storage.md](docs/storage.md) | Where files live and how they are protected |
+| [docs/calendar.md](docs/calendar.md) | Calendar setup, sign-in and sync |
 | [docs/platforms.md](docs/platforms.md) | OS / CPU matrix and packaging |
 | [docs/licensing.md](docs/licensing.md) | AGPL-3.0, commercial licensing and third-party licenses |
 | [docs/roadmap.md](docs/roadmap.md) | Remaining work |

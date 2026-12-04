@@ -37,18 +37,19 @@
       ? ''
       : d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' });
   }
+  const providerName = $derived(
+    !embed ? '' : embed.provider === 'youtube' ? 'YouTube' : embed.provider === 'vimeo' ? 'Vimeo' : 'Instagram'
+  );
   const byline = $derived(
-    [preview?.author ?? preview?.site ?? (embed ? (embed.provider === 'youtube' ? 'YouTube' : 'Vimeo') : ''), dateLabel(preview?.published)]
-      .filter(Boolean)
-      .join(' · ')
+    [preview?.author ?? preview?.site ?? providerName, dateLabel(preview?.published)].filter(Boolean).join(' · ')
   );
 
-  const title = $derived(preview?.title ?? (embed ? (embed.provider === 'youtube' ? 'YouTube video' : 'Vimeo video') : ''));
+  const title = $derived(preview?.title ?? (embed ? `${providerName} ${embed.portrait ? 'reel' : 'video'}` : ''));
 </script>
 
 <div class="slot" use:onceInView={load}>
   {#if embed}
-    <div class="video-card">
+    <div class="video-card" class:portrait={embed.portrait}>
       {#if playing}
         <iframe
           class="player"
@@ -154,6 +155,10 @@
     border: 0;
     padding: 0;
     background: #000;
+  }
+  .portrait .poster,
+  .portrait .player {
+    aspect-ratio: 9 / 14;
   }
   .poster {
     position: relative;

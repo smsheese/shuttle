@@ -1,7 +1,7 @@
 mod forward;
 mod message_ops;
 mod process_lock;
-mod process_tree;
+pub(crate) mod process_tree;
 mod protocol;
 
 pub use forward::{ForwardResult, ForwardTarget};
@@ -59,6 +59,19 @@ pub struct ConnectorManager {
     data_dir: PathBuf,
     /// Message ops waiting for the connector's `ok` / `error`, by request id.
     pending_ops: Mutex<HashMap<String, oneshot::Sender<Result<(), String>>>>,
+    /// Per connector: when its sidecar last exited and how many exits in a row came soon after
+    /// the previous one. Drives the restart backoff so a sidecar that dies on start can't loop.
+    crash_streak: Mutex<HashMap<String, (Instant, u32)>>,
+}
+
+/// Exits closer together than this count as one crash loop.
+const CRASH_WINDOW: Duration = Duration::from_secs(90);
+/// After this many quick exits in a row, stop restarting and show an error instead.
+const MAX_QUICK_EXITS: u32 = 6;
+
+/// Wait before restart number `streak` (1-based): 2 s, 4 s, 8 s, 16 s, then 30 s.
+fn restart_delay(streak: u32) -> Duration {
+    Duration::from_secs((2u64 << streak.saturating_sub(1).min(4)).min(30))
 }
 
 impl ConnectorManager {
@@ -87,6 +100,7 @@ impl ConnectorManager {
             components,
             data_dir,
             pending_ops: Mutex::new(HashMap::new()),
+            crash_streak: Mutex::new(HashMap::new()),
         }
     }
 
@@ -98,7 +112,25 @@ impl ConnectorManager {
         &self.data_dir
     }
 
+    /// Removes accounts whose setup never finished (the app closed or crashed mid-login).
+    fn drop_abandoned_setups(&self) {
+        let Ok(ids) = self.db.setup_pending_account_ids() else {
+            return;
+        };
+        for id in ids {
+            let connector_id = self
+                .db
+                .get_account(&id)
+                .map(|a| a.connector_id)
+                .unwrap_or_default();
+            tracing::info!("dropping account {id}: its login never completed");
+            self.wipe_account(&id, &connector_id);
+            let _ = self.db.delete_account(&id);
+        }
+    }
+
     pub fn resume_saved_accounts(self: &Arc<Self>) {
+        self.drop_abandoned_setups();
         let accounts = match self.db.list_accounts() {
             Ok(accounts) => accounts,
             Err(e) => {
@@ -168,11 +200,12 @@ impl ConnectorManager {
                     "groups".into(),
                 ],
                 actions: message_actions("whatsapp"),
+                needs_api_keys: false,
             },
             ConnectorInfo {
                 id: "telegram".into(),
                 name: "Telegram".into(),
-                description: "Log in with your phone number".into(),
+                description: "Scan a QR code or log in with your phone number".into(),
                 auth_type: "phone".into(),
                 capabilities: vec![
                     "text".into(),
@@ -182,6 +215,7 @@ impl ConnectorManager {
                     "channels".into(),
                 ],
                 actions: message_actions("telegram"),
+                needs_api_keys: crate::env::telegram_api_credentials().is_none(),
             },
             ConnectorInfo {
                 id: "signal".into(),
@@ -195,6 +229,7 @@ impl ConnectorManager {
                     "groups".into(),
                 ],
                 actions: message_actions("signal"),
+                needs_api_keys: false,
             },
             ConnectorInfo {
                 id: "messenger".into(),
@@ -203,6 +238,7 @@ impl ConnectorManager {
                 auth_type: "password".into(),
                 capabilities: vec!["text".into(), "groups".into()],
                 actions: message_actions("messenger"),
+                needs_api_keys: false,
             },
             ConnectorInfo {
                 id: "instagram".into(),
@@ -211,6 +247,7 @@ impl ConnectorManager {
                 auth_type: "password".into(),
                 capabilities: vec!["text".into()],
                 actions: message_actions("instagram"),
+                needs_api_keys: false,
             },
             ConnectorInfo {
                 id: "email".into(),
@@ -219,6 +256,7 @@ impl ConnectorManager {
                 auth_type: "email".into(),
                 capabilities: vec!["text".into()],
                 actions: message_actions("email"),
+                needs_api_keys: false,
             },
             ConnectorInfo {
                 id: "matrix".into(),
@@ -227,6 +265,7 @@ impl ConnectorManager {
                 auth_type: "password".into(),
                 capabilities: vec!["text".into(), "groups".into(), "channels".into()],
                 actions: message_actions("matrix"),
+                needs_api_keys: false,
             },
         ]
     }
@@ -304,6 +343,15 @@ impl ConnectorManager {
             .env("SHUTTLE_GOWA_BIN", self.components.gowa_binary())
             .env("SHUTTLE_TDLIB", self.components.tdlib_path())
             .env("SHUTTLE_SIGNAL_CLI", self.components.signal_cli());
+        if connector_id == "telegram" {
+            // The app's own Telegram API key (set in `.env` or baked into the build), so people
+            // log in without registering one at my.telegram.org.
+            if let Some((api_id, api_hash)) = crate::env::telegram_api_credentials() {
+                command
+                    .env("SHUTTLE_TELEGRAM_API_ID", api_id)
+                    .env("SHUTTLE_TELEGRAM_API_HASH", api_hash);
+            }
+        }
         process_tree::prepare_connector_command(&mut command);
 
         let child = command
@@ -1428,6 +1476,56 @@ impl ConnectorManager {
         Ok(true)
     }
 
+    /// Ask for a shared post's counts, or act on it. `share` targets are Shuttle conversation
+    /// ids of the same account.
+    pub fn media_social(
+        &self,
+        account_id: &str,
+        conversation_id: &str,
+        message_id: &str,
+        mut op: serde_json::Value,
+        request_id: &str,
+    ) -> Result<(), String> {
+        let conv = self
+            .db
+            .get_conversation(conversation_id)
+            .map_err(|e| e.to_string())?;
+        let account = self.db.get_account(account_id).map_err(|e| e.to_string())?;
+        if account.connector_id != "instagram" || conv.account_id != account_id {
+            return Err("This network does not support that action".into());
+        }
+        let msg = self
+            .db
+            .get_message(conversation_id, message_id)
+            .map_err(|e| e.to_string())?;
+        let remote_id = msg
+            .remote_id
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Message has no remote id".to_string())?;
+        if let Some(targets) = op.get_mut("to").and_then(|v| v.as_array_mut()) {
+            for target in targets {
+                let chat = self
+                    .db
+                    .get_conversation(target.as_str().unwrap_or_default())
+                    .map_err(|e| e.to_string())?;
+                if chat.account_id != account_id {
+                    return Err("That chat belongs to another account".into());
+                }
+                *target = serde_json::Value::String(chat.remote_id);
+            }
+        }
+        self.send_to_connector(
+            account_id,
+            &ConnectorRequest::MediaSocial {
+                account_id: account_id.to_string(),
+                conversation_id: conv.remote_id,
+                message_id: remote_id,
+                op,
+                request_id: request_id.to_string(),
+            },
+        )
+    }
+
     pub fn download_status_media(&self, account_id: &str, message_id: &str) -> Result<(), String> {
         if message_id.trim().is_empty() {
             return Err("Missing status message id".into());
@@ -1712,12 +1810,44 @@ impl ConnectorManager {
         if restart.is_empty() {
             return;
         }
+        let streak = {
+            let mut map = self.crash_streak.lock();
+            let now = Instant::now();
+            let streak = match map.get(connector_id) {
+                Some((last, n)) if now.duration_since(*last) < CRASH_WINDOW => n + 1,
+                _ => 1,
+            };
+            map.insert(connector_id.to_string(), (now, streak));
+            streak
+        };
+        if streak > MAX_QUICK_EXITS {
+            tracing::error!(
+                "sidecar {connector_id} exited {streak} times in a row; not restarting it"
+            );
+            for account_id in restart {
+                let _ = self
+                    .db
+                    .update_account_status(&account_id, AccountStatus::Error);
+                self.emit(
+                    "account.error",
+                    serde_json::json!({
+                        "account_id": account_id,
+                        "message": format!(
+                            "The {connector_id} connector keeps stopping right after it starts, so Shuttle gave up. Wait a minute and reconnect the account, or restart Shuttle."
+                        ),
+                    }),
+                );
+            }
+            return;
+        }
+        let delay = restart_delay(streak);
         tracing::warn!(
-            "sidecar {} exited; restarting {} account(s) in 2s",
+            "sidecar {} exited; restarting {} account(s) in {}s",
             connector_id,
-            restart.len()
+            restart.len(),
+            delay.as_secs()
         );
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(delay).await;
         for account_id in restart {
             if self.do_not_restart.lock().contains(&account_id)
                 || self.sleeping.lock().contains(&account_id)
@@ -2082,10 +2212,16 @@ fn handle_message_event(
                 if outcome.notify_eligible {
                     let cfg = config.get();
                     if notifications::should_notify_ids(db, &cfg, account_id, &conv.id) {
-                        notifications::notify_message(
-                            msg.sender_name.as_deref().unwrap_or("New message"),
-                            &msg.body,
-                        );
+                        if let Ok(account) = db.get_account(account_id) {
+                            // A bare media placeholder like `[image]` reads better as its preview.
+                            let placeholder = msg.body.starts_with('[') && msg.body.ends_with(']');
+                            notifications::notify_message(
+                                &account,
+                                &conv,
+                                msg.sender_name.as_deref(),
+                                if placeholder { &preview } else { &msg.body },
+                            );
+                        }
                     }
                 }
                 if !history {
@@ -2467,6 +2603,50 @@ async fn handle_connector_event(
                 });
             }
         }
+        "folders.updated" => {
+            // Telegram chat folders: the account keeps their names for the row above the chat list.
+            let folders = payload
+                .get("folders")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([]));
+            if let Ok(account) =
+                db.merge_account_metadata(account_id, &serde_json::json!({ "folders": folders }))
+            {
+                let _ = event_tx.send(AppEvent {
+                    kind: "account.folders".into(),
+                    payload: serde_json::json!({
+                        "account_id": account_id,
+                        "folders": account.metadata.get("folders"),
+                    }),
+                });
+            }
+        }
+        "chat.folders" => {
+            // Which folders one chat belongs to. Kept as metadata; the list query reads it.
+            let remote_id = value_to_string(payload.get("remote_id")).unwrap_or_default();
+            if remote_id.is_empty() {
+                return;
+            }
+            let ids = payload
+                .get("folder_ids")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([]));
+            let _ = db.merge_conversation_metadata(
+                account_id,
+                &remote_id,
+                &serde_json::json!({ "folder_ids": ids }),
+            );
+        }
+        "folder.synced" => {
+            // A whole folder was read: the open list can reload once instead of once per chat.
+            let _ = event_tx.send(AppEvent {
+                kind: "folder.synced".into(),
+                payload: serde_json::json!({
+                    "account_id": account_id,
+                    "folder_id": value_to_string(payload.get("folder_id")),
+                }),
+            });
+        }
         "account.avatar" => {
             let mut patch = serde_json::Map::new();
             if let Some(data) = payload.get("avatar_data").and_then(|v| v.as_str()) {
@@ -2491,6 +2671,29 @@ async fn handle_connector_event(
                     }),
                 });
             }
+        }
+        "media.social" => {
+            let jid = value_to_string(payload.get("conversation_id")).unwrap_or_default();
+            let message_id = value_to_string(payload.get("message_id")).unwrap_or_default();
+            if jid.is_empty() || message_id.is_empty() {
+                return;
+            }
+            let patch = match payload.get("social") {
+                Some(social) => serde_json::json!({ "social": social }),
+                None => serde_json::json!({}),
+            };
+            let msg = db
+                .merge_message_metadata_by_remote(account_id, &jid, &message_id, &patch)
+                .ok()
+                .flatten();
+            // The rest of the answer (comments, collections, cursor, error) goes through as is.
+            let mut reply = payload.as_object().cloned().unwrap_or_default();
+            reply.insert("account_id".into(), account_id.into());
+            reply.insert("message".into(), serde_json::json!(msg));
+            let _ = event_tx.send(AppEvent {
+                kind: "media.social".into(),
+                payload: serde_json::Value::Object(reply),
+            });
         }
         "media.downloaded" => {
             let jid = value_to_string(payload.get("conversation_id")).unwrap_or_default();
@@ -2733,5 +2936,16 @@ mod remote_id_tests {
         for raw in ["", "abc", "12345", "1234567890123456", "+00"] {
             assert!(normalize_remote_id(raw).is_err(), "{raw}");
         }
+    }
+}
+
+#[cfg(test)]
+mod restart_delay_tests {
+    use super::restart_delay;
+
+    #[test]
+    fn backs_off_then_caps() {
+        let secs: Vec<u64> = (1..=7).map(|n| restart_delay(n).as_secs()).collect();
+        assert_eq!(secs, [2, 4, 8, 16, 30, 30, 30]);
     }
 }

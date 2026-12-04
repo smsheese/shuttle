@@ -34,7 +34,7 @@ Each install records its manifest version in `components/installed.json`, and Se
 
 Publish component archives with `./scripts/publish-components.sh` (CI: `.github/workflows/publish-components.yml` on `v*` tags).
 
-Local development still uses repo `connectors/` when running `npm run tauri dev` (debug fallback).
+`npm run tauri dev` (any debug build) runs the connector scripts in the repo's `connectors/`, even if an installed build has downloaded scripts into the same data directory.
 
 | Component | Build / fetch helper |
 | --- | --- |
@@ -44,9 +44,23 @@ Local development still uses repo `connectors/` when running `npm run tauri dev`
 | Slim Python runtime | `SHUTTLE_PYTHON_SKIP_DEPS=1 ./scripts/fetch-python-runtime.sh` + `./scripts/slim-python-runtime.sh` |
 | Messenger / Instagram deps | Built into separate tarballs during `./scripts/publish-components.sh` |
 
+On Windows x86-64, `connectors/tdlib/fetch.sh` takes `tdjson.dll` and the OpenSSL, zlib and C++ runtime DLLs it needs from the `tdjson` wheel on PyPI (checked against PyPI's SHA-256), because the `aiotdlib` releases have no Windows build. PyPI has no Windows arm64 wheel, so Telegram is not offered on Windows arm64 until TDLib is built for it.
+
 GOWA is pinned to one release (`GOWA_PINNED_VERSION` in `connectors/gowa/fetch.sh`), and each archive is checked against `connectors/gowa/checksums.txt`. `SHUTTLE_GOWA_VERSION` fetches another tag, which is installed without a checksum check. The pinned release has no Windows arm64 build, so `fetch.sh` cannot get GOWA on Windows arm64 and `publish-components.sh` skips it there. WhatsApp cannot run on Windows arm64 until the pin moves to a release that has that build.
 
+## Instagram media and stories
+
+The connector reports each shared or directly sent photo, video or voice message as media, with the share's permalink, author and caption (`share_url`, `share_kind`, `share_author`, `share_caption`). Previews download in the background, newest first. A shared post or reel downloads only on click, because it costs an Instagram API call; directly sent media follows the auto-download settings. `connectors/instagram/<account>/media_refs.json` remembers how to fetch each file across restarts. Files are only fetched over HTTPS from Instagram's CDNs into the account's media cache. Disappearing media is never downloaded.
+
+Beside a shared post or reel, the details panel talks to the connector with `media_social` requests (`stats`, `like`, `collections`, `save`, `comments`, `replies`, `comment`, `share`), answered by `media.social` events. Counts are stored in the message's `social` metadata and are only those Instagram returned to the signed-in account; when the author hides public counts the panel says so. The connector logs the count fields of each answer (`[instagram] post counts: …`). Instagram has one level of replies, so answering a reply posts into its thread with a mention. Actions run only on a click and are never retried automatically. Reposting is not offered, because the Instagram library has no call for it.
+
+When a request fails because Instagram wants a login, the connector checks the session; if that fails too, the account goes to `awaiting_auth`. "Log in again" sends `fresh_login` (used once, never stored) so the saved session is replaced, keeping the same device identity.
+
+Stories use the same `status.feed` / `status.media` events as WhatsApp status: up to 40 authors, refreshed every 15 minutes, never marked as seen. Downloaded story files are removed after 48 hours. The behaviour is the same on Linux, Windows and macOS.
+
 ## Media, saving and file-manager integration
+
+Telegram media is downloaded through TDLib, copied into the same per-account `media/` cache the other networks use (TDLib's own copy is then deleted), and follows the same auto-download and retention settings. The preview shown before a download is the small one Telegram sends inside the message.
 
 | Concern | Linux | Windows | macOS |
 | --- | --- | --- | --- |
@@ -100,6 +114,16 @@ Closing the window hides it to the tray, so for most of the day Shuttle's WebVie
 On Linux, destroying the window is not enough on its own: WebKitGTK keeps its `WebProcess` (the renderer) running, so the unload also calls `webkit_web_view_terminate_web_process`. Measured on this repo's dev build, a loaded window held about 137 MB of app PSS plus 191 MB of renderer and 40 MB of network process; with the window unloaded it was 165 MB of app PSS and 45 MB of network process, with no renderer process at all. A rebuild takes 0.1-0.2 s to map the window and about a second to paint the same chat. Windows (WebView2) and macOS (WKWebView) compile and follow the same lifecycle, but whether their renderer exits on unload was not measured here.
 
 The unload is held off while a call is ringing or connected (`call.*` events tracked in Rust), and `RunEvent::ExitRequested` with no exit code is prevented, because losing the last window is not a quit: tray Quit and restart pass a code and still exit.
+
+### Desktop notification identity
+
+Notifications go through `notify-rust` (`src-tauri/src/notifications.rs`), and each OS decides the sender name differently. `register_app_identity` runs at startup.
+
+- **Windows:** a toast is attributed to its AppUserModelID, and without one the library borrows PowerShell's. Shuttle sends `com.shuttle.app` (the `identifier` in `tauri.conf.json`) and writes `HKCU\Software\Classes\AppUserModelId\com.shuttle.app` with the display name and an icon copied to the data folder, so development builds are named correctly too. The uninstaller leaves that key behind.
+- **macOS:** Shuttle asks for its bundle identifier. This only works for an installed bundle; a development build keeps the system default sender. Not run on macOS here.
+- **Linux:** the name "Shuttle" travels with each notification.
+
+A message notification has a title (the chat, or "Sender · Chat" outside direct chats), a context line ("Platform · Account") and the text. Windows and macOS show the context as the subtitle; the Linux notification spec has none, so there it is the first line of the body.
 
 ### Microphone access (voice notes)
 

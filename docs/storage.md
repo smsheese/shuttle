@@ -25,6 +25,8 @@ shuttle/
 │       ├── inbox.sqlite     # that account's conversations, messages, contacts
 │       ├── inbox.sqlite-wal
 │       └── inbox.sqlite-shm
+├── calendar/
+│   └── calendar.sqlite      # calendar accounts and a local copy of their events (not in backups)
 ├── database.sqlite.legacy   # leftover from pre-split installs (safe to delete)
 ├── secrets/                 # only if the OS keyring is unavailable (mode 0600)
 │   └── <account-id>.json
@@ -47,6 +49,9 @@ shuttle/
 | Account list + org (workspaces, priority groups, chat todos, chat notes, forwarding rules, scheduled messages) plus `app_meta` / `app_settings` | SQLite (WAL) | `app.sqlite` (renamed from `catalog.sqlite` on first launch) |
 | Inbox, chats, message text, per-chat flags (mute, workspace override) | SQLite (WAL, foreign keys), **one file per account** | `accounts/<account-id>/inbox.sqlite` |
 | Passwords, tokens, IMAP secrets, Telegram API hash | JSON | **OS keyring** first; `secrets/<id>.json` (mode `0600`) only as fallback |
+| Your own calendar entries, tagged people included | SQLite | `app.sqlite` (`planner_entries`, `planner_marks`, `planner_links`), so backups include them |
+| Calendar events | SQLite, a copy of what the provider holds | `calendar/calendar.sqlite`. Not part of backups: after a restore, add the calendar accounts again |
+| Calendar sign-ins (refresh token, OAuth client) | JSON | OS keyring under `cal-<uuid>`, same fallback. Values too long for one entry are split over `cal-<uuid>#…` entries |
 | One-time SMS/2FA codes | not stored | sent to the sidecar over stdin, then discarded |
 | WhatsApp session | GOWA sqlite | `gowa/storages/` (one GOWA store shared by all WhatsApp accounts) |
 | WhatsApp sync state (backfilled chats, per-chat cursors, imported history dump names, dumps re-read for reactions and for reply links, chats checked for reply links) | JSON | `connectors/whatsapp/<account-id>/sync-state.json` |

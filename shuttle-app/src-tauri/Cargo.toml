@@ -1,6 +1,6 @@
 [package]
 name = "shuttle"
-version = "0.7.0"
+version = "0.8.0"
 description = "Local-first unified messaging desktop app"
 authors = ["Sheese Sheikh <https://shee.se>"]
 homepage = "https://shee.se"
@@ -59,6 +59,7 @@ sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   "Win32_System_JobObjects",
+  "Win32_System_Registry",
   "Win32_System_Threading",
 ] }
 # Both are already in the tree through wry; naming them lets permissions.rs answer WebView2's

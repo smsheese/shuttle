@@ -11,7 +11,7 @@ case "$os-$arch" in
   Linux-aarch64|Linux-arm64) needle="linux.*aarch64|linux.*arm64" ;;
   Darwin-arm64) needle="darwin.*arm64|macos.*arm64" ;;
   Darwin-x86_64) needle="darwin.*x86_64|macos.*x86_64" ;;
-  MINGW*-x86_64|MSYS*-x86_64|CYGWIN*-x86_64) needle="windows.*x86_64|windows.*amd64|win.*amd64" ;;
+  MINGW*-x86_64|MSYS*-x86_64|CYGWIN*-x86_64) needle="" ;; # no Windows asset upstream: see the PyPI path below
   MINGW*-aarch64|MSYS*-aarch64|CYGWIN*-aarch64|MINGW*-arm64|MSYS*-arm64|CYGWIN*-arm64) needle="windows.*arm64|windows.*aarch64|win.*arm64" ;;
   *)
     echo "Unsupported platform: $os $arch" >&2
@@ -19,6 +19,44 @@ case "$os-$arch" in
     exit 1
     ;;
 esac
+
+if [[ -z "$needle" ]]; then
+  # aiotdlib publishes no Windows build, so take tdjson.dll (and the OpenSSL, zlib and C++
+  # runtime DLLs it links against) from the `tdjson` wheel on PyPI (MIT-licensed packaging of
+  # TDLib, BSL-1.0). Only win_amd64 wheels exist; Windows ARM64 has no prebuilt TDLib.
+  python3 - "$DIR" <<'PY'
+import hashlib, json, sys, urllib.request, zipfile, io
+from pathlib import Path
+
+dest = Path(sys.argv[1])
+meta = json.loads(urllib.request.urlopen("https://pypi.org/pypi/tdjson/json", timeout=30).read())
+wheels = [f for f in meta["urls"] if f["filename"].endswith("win_amd64.whl")]
+if not wheels:
+    raise SystemExit("no win_amd64 tdjson wheel on PyPI; build TDLib from https://github.com/tdlib/td")
+# Every wheel carries the same TDLib build; take the plain CPython 3.12 one (Shuttle's minimum).
+wheel = next((f for f in wheels if "-cp312-cp312-" in f["filename"]), sorted(wheels, key=lambda f: f["filename"])[0])
+print("Downloading", wheel["url"])
+data = urllib.request.urlopen(wheel["url"], timeout=120).read()
+if hashlib.sha256(data).hexdigest() != wheel["digests"]["sha256"]:
+    raise SystemExit("tdjson wheel failed its SHA-256 check; refusing to use it")
+zf = zipfile.ZipFile(io.BytesIO(data))
+found = False
+for name in zf.namelist():
+    if not name.startswith("tdjson.libs/") or not name.endswith(".dll"):
+        continue
+    base = Path(name).name
+    # delvewheel hashes the library names; the connector looks for plain tdjson.dll.
+    # The other DLLs keep their hashed names because tdjson.dll imports them by that name.
+    if base.startswith("tdjson-"):
+        base, found = "tdjson.dll", True
+    (dest / base).write_bytes(zf.read(name))
+    print("extracted", base)
+if not found:
+    raise SystemExit("no tdjson library inside wheel")
+PY
+  echo "TDLib installed under $DIR"
+  exit 0
+fi
 
 export NEEDLE="$needle"
 url="$(python3 - <<'PY'

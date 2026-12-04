@@ -47,7 +47,14 @@ import type {
 import type { TelemetryErrorContext, TelemetryProps } from './telemetry/types';
 
 export async function listAccounts(): Promise<Account[]> {
-  return isTauri() ? invoke('list_accounts') : mockApi.listAccounts();
+  const all = await (isTauri() ? invoke<Account[]>('list_accounts') : mockApi.listAccounts());
+  // An account whose first login has not succeeded yet is still being set up: keep it out of the app.
+  return all.filter((a) => a.metadata?.setup_pending !== true);
+}
+
+/** Deletes an account whose login never succeeded. An account that has logged in is never touched. */
+export async function discardPendingAccount(accountId: string): Promise<boolean> {
+  return isTauri() ? invoke<boolean>('discard_pending_account', { accountId }) : false;
 }
 
 export async function listConnectors(): Promise<ConnectorInfo[]> {
@@ -190,13 +197,15 @@ export async function listConversations(
   priorityGroup?: string,
   archivedOnly?: boolean,
   offset = 0,
-  limit = 30
+  limit = 30,
+  folderId?: string
 ): Promise<Conversation[]> {
   return isTauri()
     ? invoke('list_conversations', {
         accountId: accountId ?? null,
         workspaceId: workspaceId ?? null,
         priorityGroup: priorityGroup ?? null,
+        folderId: folderId ?? null,
         archivedOnly: archivedOnly ?? false,
         offset,
         limit,
@@ -208,13 +217,15 @@ export async function countConversations(
   accountId?: string,
   workspaceId?: string,
   priorityGroup?: string,
-  archivedOnly?: boolean
+  archivedOnly?: boolean,
+  folderId?: string
 ): Promise<number> {
   return isTauri()
     ? invoke('count_conversations', {
         accountId: accountId ?? null,
         workspaceId: workspaceId ?? null,
         priorityGroup: priorityGroup ?? null,
+        folderId: folderId ?? null,
         archivedOnly: archivedOnly ?? false,
       })
     : mockApi.countConversations(accountId, workspaceId, priorityGroup, archivedOnly);

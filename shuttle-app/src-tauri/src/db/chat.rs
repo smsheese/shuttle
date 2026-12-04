@@ -272,6 +272,19 @@ fn is_placeholder_body(body: &str) -> bool {
     )
 }
 
+/// The text older Telegram syncs stored instead of media: `Photo`, `Video: caption`,
+/// `Document name.pdf`, `😀 Sticker`.
+fn is_legacy_media_label(body: &str) -> bool {
+    let head = body.split(':').next().unwrap_or("").trim();
+    matches!(
+        head,
+        "Photo" | "Video" | "Video message" | "Voice message" | "Audio" | "GIF"
+    ) || head == "Document"
+        || head.starts_with("Document ")
+        || head == "Sticker"
+        || head.ends_with(" Sticker")
+}
+
 /// A change to a stored message. The same fact arrives for a change made on the phone and for
 /// one made from this app, so both take this one path.
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -412,17 +425,21 @@ fn lite_by_id(conn: &Connection, id: &str) -> Result<Option<Lite>, DbError> {
         .map_err(DbError::from)
 }
 
+/// The `IS NOT NULL` term must stay as written: it is what lets SQLite use the partial index
+/// `idx_conversations_aliased` instead of reading every chat of the account.
+pub(super) const ALIAS_FILTER: &str = "account_id = ?1
+    AND json_extract(metadata, '$.alt_remote_ids') IS NOT NULL
+    AND EXISTS (
+        SELECT 1 FROM json_each(conversations.metadata, '$.alt_remote_ids') WHERE value = ?2
+    )";
+
 /// A chat that earlier events recorded as another name for `jid`.
 fn lite_by_stored_alias(
     conn: &Connection,
     account_id: &str,
     jid: &str,
 ) -> Result<Option<Lite>, DbError> {
-    let sql = format!(
-        "{LITE_SELECT} WHERE account_id = ?1 AND EXISTS (
-            SELECT 1 FROM json_each(conversations.metadata, '$.alt_remote_ids') WHERE value = ?2
-         ) LIMIT 1"
-    );
+    let sql = format!("{LITE_SELECT} WHERE {ALIAS_FILTER} LIMIT 1");
     conn.query_row(&sql, params![account_id, jid], map_lite)
         .optional()
         .map_err(DbError::from)
@@ -2361,9 +2378,15 @@ fn ingest_locked(
             // A media message is often reported before its caption arrives, so the stored body
             // can be the placeholder `[video]` (or `unknown` from an older build) while the real
             // text is already in the metadata. Take the caption from that later report.
+            // Older builds stored a Telegram photo or video as words only ("Photo: caption"). The
+            // first report that carries the media facts replaces that label with the real body.
+            let relabel = base.get("media_type").is_none()
+                && msg.metadata.get("media_type").is_some()
+                && is_legacy_media_label(&stored_body)
+                && stored_body != msg.body;
             if !is_revoked(&base)
-                && is_placeholder_body(&stored_body)
-                && !is_placeholder_body(&msg.body)
+                && (relabel
+                    || (is_placeholder_body(&stored_body) && !is_placeholder_body(&msg.body)))
             {
                 adopt_caption(conn, &lite, &existing_id, &msg.body)?;
                 return duplicate(true, conn, &lite, merged);
@@ -2486,6 +2509,7 @@ fn list_filter(
     workspace_id: Option<&str>,
     account_workspace: Option<&str>,
     priority_group: Option<&str>,
+    folder_id: Option<&str>,
 ) -> (String, Vec<rusqlite::types::Value>) {
     use rusqlite::types::Value as Sql;
     let mut sql = String::from("c.archived = ? AND c.remote_id NOT LIKE 'status@%'");
@@ -2502,6 +2526,13 @@ fn list_filter(
         sql.push_str(" AND c.priority_group = ?");
         vals.push(Sql::Text(pg.to_string()));
     }
+    if let Some(folder) = folder_id {
+        // Telegram folders: the connector keeps each chat's folder ids in its metadata.
+        sql.push_str(
+            " AND EXISTS (SELECT 1 FROM json_each(c.metadata, '$.folder_ids') WHERE value = ?)",
+        );
+        vals.push(Sql::Text(folder.to_string()));
+    }
     (sql, vals)
 }
 
@@ -2511,6 +2542,29 @@ impl Database {
         account_id: Option<&str>,
         workspace_id: Option<&str>,
         priority_group: Option<&str>,
+        archived_only: bool,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Vec<Conversation>, DbError> {
+        self.list_conversations_in(
+            account_id,
+            workspace_id,
+            priority_group,
+            None,
+            archived_only,
+            offset,
+            limit,
+        )
+    }
+
+    /// `list_conversations` limited to one Telegram folder when `folder_id` is given.
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_conversations_in(
+        &self,
+        account_id: Option<&str>,
+        workspace_id: Option<&str>,
+        priority_group: Option<&str>,
+        folder_id: Option<&str>,
         archived_only: bool,
         offset: i64,
         limit: i64,
@@ -2531,6 +2585,7 @@ impl Database {
                 workspace_id,
                 account.workspace_id.as_deref(),
                 priority_group,
+                folder_id,
             );
             let sql = format!(
                 "{CONV_SELECT} WHERE {cond}
@@ -2578,6 +2633,18 @@ impl Database {
         priority_group: Option<&str>,
         archived_only: bool,
     ) -> Result<i64, DbError> {
+        self.count_conversations_in(account_id, workspace_id, priority_group, None, archived_only)
+    }
+
+    /// `count_conversations` limited to one Telegram folder when `folder_id` is given.
+    pub fn count_conversations_in(
+        &self,
+        account_id: Option<&str>,
+        workspace_id: Option<&str>,
+        priority_group: Option<&str>,
+        folder_id: Option<&str>,
+        archived_only: bool,
+    ) -> Result<i64, DbError> {
         let accounts = match account_id {
             Some(aid) => vec![self.get_account(aid)?],
             None => self.list_accounts()?,
@@ -2591,6 +2658,7 @@ impl Database {
                 workspace_id,
                 account.workspace_id.as_deref(),
                 priority_group,
+                folder_id,
             );
             let sql = format!("SELECT COUNT(*) FROM conversations c WHERE {cond}");
             let n: i64 =

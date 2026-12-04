@@ -33,6 +33,20 @@ pub fn posthog_api_key() -> Option<String> {
     runtime_or_embedded("POSTHOG_API_KEY", option_env!("SHUTTLE_POSTHOG_API_KEY"))
 }
 
+/// Shuttle's own Telegram `api_id` / `api_hash` (from https://my.telegram.org), as a pair.
+/// Without them the Telegram form asks the person for their own.
+pub fn telegram_api_credentials() -> Option<(String, String)> {
+    let id = runtime_or_embedded(
+        "SHUTTLE_TELEGRAM_API_ID",
+        option_env!("SHUTTLE_TELEGRAM_API_ID"),
+    )?;
+    let hash = runtime_or_embedded(
+        "SHUTTLE_TELEGRAM_API_HASH",
+        option_env!("SHUTTLE_TELEGRAM_API_HASH"),
+    )?;
+    Some((id, hash))
+}
+
 pub fn posthog_host() -> String {
     runtime_or_embedded("POSTHOG_HOST", option_env!("SHUTTLE_POSTHOG_HOST"))
         .unwrap_or_else(|| "https://eu.i.posthog.com".into())

@@ -136,10 +136,43 @@ pub fn create_account(
         .db
         .create_account(&connector_id, &name)
         .map_err(|e| e.to_string())?;
+    // Kept only once the login succeeds: see `discard_pending_account`.
+    let account = state
+        .db
+        .mark_setup_pending(&account.id)
+        .map_err(|e| e.to_string())?;
     let mut props = serde_json::Map::new();
     props.insert("connector_type".into(), serde_json::json!(connector_id));
     state.telemetry.track("account_add_completed", props);
     Ok(account)
+}
+
+/// Drops an account whose login never succeeded (setup cancelled or failed). An account that
+/// has logged in before is never touched. Returns whether anything was removed.
+#[tauri::command]
+pub fn discard_pending_account(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<bool, String> {
+    let Ok(account) = state.db.get_account(&account_id) else {
+        return Ok(false);
+    };
+    if account
+        .metadata
+        .get(crate::db::SETUP_PENDING)
+        .and_then(|v| v.as_bool())
+        != Some(true)
+    {
+        return Ok(false);
+    }
+    state
+        .connectors
+        .wipe_account(&account_id, &account.connector_id);
+    state
+        .db
+        .delete_account(&account_id)
+        .map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 #[tauri::command]
@@ -208,6 +241,7 @@ pub fn list_conversations(
     account_id: Option<String>,
     workspace_id: Option<String>,
     priority_group: Option<String>,
+    folder_id: Option<String>,
     archived_only: Option<bool>,
     offset: Option<i64>,
     limit: Option<i64>,
@@ -215,10 +249,11 @@ pub fn list_conversations(
     let started = std::time::Instant::now();
     let result = state
         .db
-        .list_conversations(
+        .list_conversations_in(
             account_id.as_deref(),
             workspace_id.as_deref(),
             priority_group.as_deref(),
+            folder_id.as_deref(),
             archived_only.unwrap_or(false),
             offset.unwrap_or(0),
             limit.unwrap_or(30),
@@ -234,14 +269,16 @@ pub fn count_conversations(
     account_id: Option<String>,
     workspace_id: Option<String>,
     priority_group: Option<String>,
+    folder_id: Option<String>,
     archived_only: Option<bool>,
 ) -> Result<i64, String> {
     state
         .db
-        .count_conversations(
+        .count_conversations_in(
             account_id.as_deref(),
             workspace_id.as_deref(),
             priority_group.as_deref(),
+            folder_id.as_deref(),
             archived_only.unwrap_or(false),
         )
         .map_err(|e| e.to_string())

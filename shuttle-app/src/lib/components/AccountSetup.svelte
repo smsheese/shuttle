@@ -10,6 +10,7 @@
   } from '$lib/api';
   import { CONNECTOR_COLORS, type ConnectorInfo, type ConnectorRequirements } from '$lib/types';
   import type { UnlistenFn } from '@tauri-apps/api/event';
+  import qrcode from 'qrcode-generator';
 
   interface Props {
     open: boolean;
@@ -17,7 +18,14 @@
     onclose: () => void;
     oncreate: (connectorId: string, name: string, credentials: Record<string, string>, accentColor: string) => void;
     onsubmit?: (credentials: Record<string, string>) => void;
+    /** Setup was cancelled or abandoned before the login succeeded. */
+    oncancel?: () => void;
+    /** Log an existing account in again (QR code or phone) instead of adding a new one. */
+    relogin?: { accountId: string; connectorId: string; name: string } | null;
+    onrelogin?: (accountId: string, credentials: Record<string, string>) => void;
     qrData?: string | null;
+    /** Text to draw as a QR code, for logins that hand out a link (Telegram). */
+    qrLink?: string | null;
     connecting?: boolean;
     errorMessage?: string | null;
     authMethod?: string | null;
@@ -32,7 +40,11 @@
     onclose,
     oncreate,
     onsubmit,
+    oncancel,
+    relogin = null,
+    onrelogin,
     qrData = null,
+    qrLink = null,
     connecting = false,
     standalone = false,
     errorMessage = null,
@@ -53,6 +65,8 @@
   let smtpHost = $state('');
   let telegramApiId = $state('');
   let telegramApiHash = $state('');
+  /** Telegram: scan a code from the phone's Devices screen, or type the phone number. */
+  let telegramMethod = $state<'qr' | 'phone'>('qr');
   let qrReady = $state(false);
   let authStarted = $state(false);
   let requirements = $state<ConnectorRequirements | null>(null);
@@ -84,7 +98,7 @@
     },
     telegram: {
       gradient: 'linear-gradient(135deg, #2AABEE 0%, #229ED9 100%)',
-      tagline: 'Log in with your phone number',
+      tagline: 'Scan a QR code or log in with your phone number',
     },
     signal: {
       gradient: 'linear-gradient(135deg, #3A76F0 0%, #2E6BD0 100%)',
@@ -121,6 +135,11 @@
       { title: 'Open WhatsApp', detail: 'On your phone, open the WhatsApp app' },
       { title: 'Linked Devices', detail: 'Tap Settings → Linked Devices' },
       { title: 'Scan this code', detail: 'Tap "Link a Device" and point your camera here' },
+    ],
+    telegram: [
+      { title: 'Open Telegram', detail: 'On your phone, open the Telegram app' },
+      { title: 'Devices', detail: 'Tap Settings → Devices → Link Desktop Device' },
+      { title: 'Scan this code', detail: 'Point your camera at the QR code. With two-step verification on, Shuttle then asks for your password.' },
     ],
     signal: [
       { title: 'Open Signal', detail: 'Launch Signal on your linked phone' },
@@ -182,8 +201,9 @@
     const out: Record<string, string> = {};
     const kind = selectedConnector?.auth_type;
     if (kind === 'phone') {
+      if (selectedConnector?.id === 'telegram') out.login_method = telegramMethod;
       const phone = phoneNumber.trim().startsWith('+') ? phoneNumber.trim() : `+${phoneNumber.trim()}`;
-      if (phone.length > 1) out.phone = phone;
+      if (phone.length > 1 && !(selectedConnector?.id === 'telegram' && telegramMethod === 'qr')) out.phone = phone;
       if (telegramApiId.trim()) out.api_id = telegramApiId.trim();
       if (telegramApiHash.trim()) out.api_hash = telegramApiHash.trim();
     }
@@ -228,7 +248,11 @@
     } finally {
       downloading = false;
     }
-    oncreate(selectedConnector.id, accountName.trim(), collectCredentials(), accentColor);
+    if (relogin) {
+      onrelogin?.(relogin.accountId, collectCredentials());
+    } else {
+      oncreate(selectedConnector.id, accountName.trim(), collectCredentials(), accentColor);
+    }
     authStarted = true;
     qrReady = false;
   }
@@ -254,6 +278,7 @@
     smtpHost = '';
     telegramApiId = '';
     telegramApiHash = '';
+    telegramMethod = 'qr';
     qrReady = false;
     authStarted = false;
     signalAcknowledged = false;
@@ -272,7 +297,12 @@
   }
 
   function goBack() {
+    if (relogin) {
+      handleClose();
+      return;
+    }
     if (view === 'setup') {
+      oncancel?.();
       view = 'list';
       selectedConnector = null;
       authStarted = false;
@@ -324,11 +354,26 @@
     return `data:image/png;base64,${data}`;
   }
 
-  const displayQr = $derived(qrData ? qrSrc(qrData) : null);
+  /** Draws a login link as an SVG QR code. */
+  function linkToQr(link: string): string {
+    const qr = qrcode(0, 'M');
+    qr.addData(link);
+    qr.make();
+    return `data:image/svg+xml;base64,${btoa(qr.createSvgTag({ cellSize: 6, margin: 2, scalable: true }))}`;
+  }
+
+  const displayQr = $derived(
+    authMethod === 'qr_link' && qrLink ? linkToQr(qrLink) : qrData ? qrSrc(qrData) : null,
+  );
+  const showQrPanel = $derived.by(() => {
+    const connector = selectedConnector;
+    return connector?.auth_type === 'qr' || authMethod === 'qr_link';
+  });
 
   const authSteps = $derived.by(() => {
     const connector = selectedConnector;
     if (!connector) return PHONE_STEPS.default;
+    if (connector.id === 'telegram' && telegramMethod === 'qr') return QR_STEPS.telegram;
     return connector.auth_type === 'qr'
       ? (QR_STEPS[connector.id] ?? QR_STEPS.default)
       : (PHONE_STEPS[connector.id] ?? PHONE_STEPS.default);
@@ -336,6 +381,17 @@
 
   $effect(() => {
     if (!open) reset();
+  });
+
+  // Logging an existing account in again opens straight on its login step.
+  $effect(() => {
+    if (!open || !relogin || view !== 'list') return;
+    const target = relogin;
+    const connector = connectors.find((c) => c.id === target.connectorId);
+    if (!connector) return;
+    void startSetup(connector).then(() => {
+      accountName = target.name;
+    });
   });
 </script>
 
@@ -426,7 +482,7 @@
         </div>
       {:else if selectedConnector}
         {@const meta = brandMeta(selectedConnector.id)}
-        {@const isQr = selectedConnector.auth_type === 'qr'}
+        {@const isQr = showQrPanel}
 
         <header class="setup-header">
           <div class="header-left">
@@ -455,10 +511,10 @@
             id="account-name"
             bind:value={accountName}
             placeholder="e.g. Work WhatsApp"
-            disabled={authStarted}
+            disabled={authStarted || !!relogin}
           />
           <label for="account-accent">Account accent colour</label>
-          <input id="account-accent" class="account-accent" type="color" bind:value={accentColor} disabled={authStarted || downloading} />
+          <input id="account-accent" class="account-accent" type="color" bind:value={accentColor} disabled={authStarted || downloading || !!relogin} />
           <p class="hint">{meta.tagline}</p>
           {#if requirements && requirements.total_download_bytes > 0}
             <p class="download-estimate">
@@ -501,15 +557,26 @@
           {/if}
 
           {#if selectedConnector.auth_type === 'phone'}
-            <label for="phone">Phone number</label>
-            <input
-              id="phone"
-              type="tel"
-              bind:value={phoneNumber}
-              placeholder="+15551234567"
-              disabled={authStarted && authMethod === 'code'}
-            />
             {#if selectedConnector.id === 'telegram'}
+              <div class="method-switch" role="radiogroup" aria-label="Telegram login method">
+                <button type="button" role="radio" aria-checked={telegramMethod === 'qr'} class:active={telegramMethod === 'qr'} disabled={authStarted} onclick={() => (telegramMethod = 'qr')}>QR code</button>
+                <button type="button" role="radio" aria-checked={telegramMethod === 'phone'} class:active={telegramMethod === 'phone'} disabled={authStarted} onclick={() => (telegramMethod = 'phone')}>Phone number</button>
+              </div>
+            {/if}
+            {#if selectedConnector.id !== 'telegram' || telegramMethod === 'phone'}
+              <label for="phone">Phone number</label>
+              <input
+                id="phone"
+                type="tel"
+                bind:value={phoneNumber}
+                placeholder="+15551234567"
+                disabled={authStarted && authMethod === 'code'}
+              />
+            {/if}
+            {#if selectedConnector.id === 'telegram' && selectedConnector.needs_api_keys}
+              <p class="hint">
+                This build has no Telegram app key. Get your own at my.telegram.org (API development tools).
+              </p>
               <label for="api-id">Telegram API ID</label>
               <input id="api-id" bind:value={telegramApiId} placeholder="From my.telegram.org" disabled={authStarted} />
               <label for="api-hash">Telegram API hash</label>
@@ -921,6 +988,37 @@
     grid-template-columns: 1fr 1fr;
     gap: 20px;
     align-items: start;
+  }
+
+  .method-switch {
+    display: flex;
+    gap: 4px;
+    padding: 3px;
+    border-radius: 10px;
+    background: rgba(128, 128, 128, 0.18);
+  }
+
+  .method-switch button {
+    flex: 1;
+    border: 0;
+    border-radius: 8px;
+    padding: 7px 10px;
+    font: inherit;
+    color: inherit;
+    background: transparent;
+    cursor: pointer;
+  }
+
+  .method-switch button.active {
+    background: rgba(255, 255, 255, 0.85);
+    color: #222;
+    font-weight: 600;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.15);
+  }
+
+  .method-switch button:disabled {
+    cursor: default;
+    opacity: 0.7;
   }
 
   .qr-panel {

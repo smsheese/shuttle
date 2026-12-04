@@ -272,6 +272,8 @@ export interface ConnectorInfo {
   capabilities: string[];
   /** What can be done to a message that is already on the network. */
   actions: MessageActions;
+  /** The person must type in the app's API key (Telegram) because this build has none built in. */
+  needs_api_keys?: boolean;
 }
 
 /** Message actions one network supports. The core enforces the same rules. */

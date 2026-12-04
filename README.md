@@ -31,7 +31,7 @@ Sidecars are Python processes over a newline-delimited JSON protocol — **one p
 | Network | Integrator | Auth | Notes |
 | --- | --- | --- | --- |
 | WhatsApp | [GOWA](https://github.com/aldinokemal/go-whatsapp-web-multidevice) (local, `127.0.0.1`) | QR | MIT; uses [whatsmeow](https://github.com/tulir/whatsmeow) (MPL-2.0) |
-| Telegram | [TDLib](https://github.com/tdlib/td) `tdjson` | Phone + code | Official client library (BSL-1.0). You supply your own `api_id` / `api_hash` |
+| Telegram | [TDLib](https://github.com/tdlib/td) `tdjson` | QR code, or phone + code | Official client library (BSL-1.0). You supply your own `api_id` / `api_hash` |
 | Signal | [signal-cli](https://github.com/AsamK/signal-cli) JSON-RPC | Phone | Unofficial. **GPL-3.0**; downloaded on demand (~350 MB) |
 | Messenger | [fbchat](https://github.com/fbchat-dev/fbchat) | Email + password | Unofficial private API (BSD-3-Clause) |
 | Instagram | [instagrapi](https://github.com/subzeroid/instagrapi) | Username + password | Unofficial private API (MIT) |

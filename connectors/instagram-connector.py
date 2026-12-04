@@ -31,6 +31,74 @@ VERSION = "1.0.0"
 CAPABILITIES = ["text", "media"]
 
 
+def _post_url(media: Any) -> str | None:
+    """Permalink of a shared post, reel or IGTV video (the app turns the URL into a link card)."""
+    code = getattr(media, "code", None)
+    if not code:
+        return None
+    kind = "reel" if str(getattr(media, "product_type", "") or "") == "clips" else "p"
+    return f"https://www.instagram.com/{kind}/{code}/"
+
+
+def _first_url(value: Any) -> str | None:
+    s = str(value or "")
+    if not s.startswith("http"):
+        return None
+    # Drop tracking parameters (?id=…&is_sponsored=…) from post and reel permalinks.
+    if "instagram.com/" in s:
+        s = s.split("?", 1)[0]
+    return s
+
+
+def shared_text(item: Any) -> str:
+    """The message text, plus the link of whatever was shared (reel, post, story, link).
+
+    Instagram carries shares in separate fields with an empty `text`, so without this a shared
+    reel shows as an empty message.
+    """
+    text = (getattr(item, "text", None) or "").strip()
+    link = getattr(item, "link", None)
+    if not text and link is not None:
+        text = (getattr(link, "text", None) or "").strip()
+    url = None
+    caption = ""
+    for field in ("clip", "media_share"):
+        media = getattr(item, field, None)
+        if media is not None:
+            url = _post_url(media)
+            caption = (getattr(media, "caption_text", None) or "").strip()
+            if url:
+                break
+    if not url:
+        for xma in [getattr(item, "xma_share", None), *(getattr(item, "generic_xma", None) or [])]:
+            if xma is None:
+                continue
+            url = _first_url(getattr(xma, "video_url", None))
+            caption = (getattr(xma, "title", None) or getattr(xma, "header_title_text", None) or "").strip()
+            if url:
+                break
+    if not url:
+        for field in ("story_share", "reel_share", "felix_share"):
+            data = getattr(item, field, None)
+            if isinstance(data, dict):
+                media = data.get("media") or {}
+                code = media.get("code") if isinstance(media, dict) else None
+                if code:
+                    url = f"https://www.instagram.com/p/{code}/"
+                    break
+                if not text:
+                    text = (data.get("text") or data.get("message") or "").strip()
+    if url and url not in text:
+        text = f"{text}\n{url}".strip()
+    if not text and caption:
+        text = caption
+    if not text:
+        kind = str(getattr(item, "item_type", "") or "")
+        if kind and kind != "text":
+            text = f"[{kind.replace('_', ' ')}]"
+    return text
+
+
 class InstagramSession:
     def __init__(self, account_id: str, credentials: dict[str, Any]):
         self.account_id = account_id
@@ -148,23 +216,32 @@ class InstagramSession:
                         items = list(extra)
                 except Exception as e:
                     log(CONNECTOR_ID, f"messages {tid}: {e}")
+            names = {
+                str(getattr(user, "pk", "")): getattr(user, "full_name", None) or getattr(user, "username", None)
+                for user in (getattr(thread, "users", None) or [])
+            }
             for item in reversed(items):
-                self._emit_item(tid, item, history=initial)
+                self._emit_item(tid, item, history=initial, names=names)
         if initial:
             self._history_done = True
             self._syncing = False
             emit_event(self.account_id, "history.sync.completed", {})
 
-    def _emit_item(self, tid: str, item: Any, history: bool) -> None:
+    def _emit_item(
+        self, tid: str, item: Any, history: bool, names: Optional[dict[str, Any]] = None
+    ) -> None:
         mid = str(getattr(item, "id", "") or "")
         if mid and mid in self._seen:
             return
         if mid:
             self._seen.add(mid)
-        text = getattr(item, "text", None) or ""
+        if str(getattr(item, "item_type", "") or "") == "action_log":
+            return  # "X liked a message" style system rows, not chat content
+        text = shared_text(item)
         user_id = str(getattr(item, "user_id", "") or "")
         me = str(getattr(self.client, "user_id", "") or "")
         from_me = bool(user_id and me and user_id == me)
+        sender_name = None if from_me else (names or {}).get(user_id)
         emit_event(
             self.account_id,
             "message.sent" if from_me else "message.received",
@@ -178,6 +255,7 @@ class InstagramSession:
                     "text": text,
                     "timestamp": to_rfc3339(getattr(item, "timestamp", None)),
                     "from_me": from_me,
+                    **({"sender_name": str(sender_name)} if sender_name else {}),
                 },
             },
         )

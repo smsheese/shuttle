@@ -123,8 +123,10 @@ export function vcardFor(c: ContactPayload): string {
 }
 
 export interface VideoEmbed {
-  provider: 'youtube' | 'vimeo';
+  provider: 'youtube' | 'vimeo' | 'instagram-reel' | 'instagram-p';
   id: string;
+  /** Tall player (Instagram reels and posts) instead of 16:9. */
+  portrait?: boolean;
   /** Player URL for an iframe; autoplay is added when it is opened. */
   embedUrl: string;
   watchUrl: string;
@@ -157,6 +159,19 @@ export function videoEmbed(raw: string | null | undefined): VideoEmbed | null {
       embedUrl: `https://www.youtube-nocookie.com/embed/${ytId}?rel=0&playsinline=1`,
       watchUrl: `https://www.youtube.com/watch?v=${ytId}`,
     };
+  }
+  if (host === 'instagram.com') {
+    const m = u.pathname.match(/^\/(?:[\w.]+\/)?(reels?|p|tv)\/([\w-]{5,20})/);
+    if (m) {
+      const reel = m[1] !== 'p';
+      return {
+        provider: reel ? 'instagram-reel' : 'instagram-p',
+        id: m[2],
+        portrait: true,
+        embedUrl: `https://www.instagram.com/${reel ? 'reel' : 'p'}/${m[2]}/embed/`,
+        watchUrl: `https://www.instagram.com/${reel ? 'reel' : 'p'}/${m[2]}/`,
+      };
+    }
   }
   if (host === 'vimeo.com' || host === 'player.vimeo.com') {
     const m = u.pathname.match(/\/(\d{5,12})(?:\/|$)/);

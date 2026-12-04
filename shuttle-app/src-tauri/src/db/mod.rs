@@ -271,7 +271,39 @@ impl Database {
         if n == 0 {
             return Err(DbError::NotFound(id.to_string()));
         }
+        if status == AccountStatus::Connected {
+            // The first successful login ends account setup; from here the account is kept.
+            let metadata: String = conn.query_row(
+                "SELECT metadata FROM accounts WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )?;
+            if let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str(&metadata) {
+                if map.remove(SETUP_PENDING).is_some() {
+                    conn.execute(
+                        "UPDATE accounts SET metadata = ?1 WHERE id = ?2",
+                        params![serde_json::Value::Object(map).to_string(), id],
+                    )?;
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Marks a freshly added account as still being set up. It is dropped if the login never
+    /// succeeds (see `setup_pending_account_ids`).
+    pub fn mark_setup_pending(&self, id: &str) -> Result<Account, DbError> {
+        self.merge_account_metadata(id, &serde_json::json!({ SETUP_PENDING: true }))
+    }
+
+    /// Accounts added but never logged in successfully.
+    pub fn setup_pending_account_ids(&self) -> Result<Vec<String>, DbError> {
+        Ok(self
+            .list_accounts()?
+            .into_iter()
+            .filter(|a| a.metadata.get(SETUP_PENDING).and_then(|v| v.as_bool()) == Some(true))
+            .map(|a| a.id)
+            .collect())
     }
 
     pub fn update_account_identity(&self, id: &str, identity: &str) -> Result<(), DbError> {
@@ -1046,7 +1078,7 @@ impl Database {
             }
             let inbox = self.inbox(&account.id)?;
             let count: i64 = inbox.conn.lock().query_row(
-                &format!("SELECT COALESCE(SUM(unread_count), 0) FROM conversations WHERE archived = 0 AND muted = 0 AND {BADGE_COUNTS}"),
+                &format!("SELECT COALESCE(SUM(unread_count), 0) FROM conversations WHERE unread_count > 0 AND archived = 0 AND muted = 0 AND {BADGE_COUNTS}"),
                 [],
                 |r| r.get(0),
             )?;
@@ -1071,7 +1103,7 @@ impl Database {
         for account in self.list_accounts()? {
             let inbox = self.inbox(&account.id)?;
             let count = inbox.conn.lock().query_row(
-                &format!("SELECT COALESCE(SUM(unread_count), 0) FROM conversations WHERE archived = 0 AND {BADGE_COUNTS}"),
+                &format!("SELECT COALESCE(SUM(unread_count), 0) FROM conversations WHERE unread_count > 0 AND archived = 0 AND {BADGE_COUNTS}"),
                 [],
                 |r| r.get(0),
             )?;
@@ -2375,6 +2407,9 @@ fn parse_account_status(s: &str) -> AccountStatus {
         _ => AccountStatus::Disconnected,
     }
 }
+
+/// Account metadata key: set while a new account's login has not succeeded yet.
+pub const SETUP_PENDING: &str = "setup_pending";
 
 fn account_status_str(s: &AccountStatus) -> &'static str {
     match s {

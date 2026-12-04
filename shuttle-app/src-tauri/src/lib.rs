@@ -87,6 +87,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let state = init_state(app.handle());
+            notifications::register_app_identity(state.db.data_dir());
             // Downloads live in the app-private cache; older builds wrote to Documents, and
             // those files stay viewable.
             let cache = media_store::media_cache_root(state.db.data_dir());
@@ -141,6 +142,7 @@ pub fn run() {
             commands::list_connectors,
             commands::create_account,
             commands::delete_account,
+            commands::discard_pending_account,
             commands::update_account,
             commands::list_conversations,
             commands::count_conversations,

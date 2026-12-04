@@ -280,6 +280,22 @@ def file_unlock(f) -> None:
 
 
 def pid_alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        # os.kill(pid, 0) is CTRL_C_EVENT on Windows: it would interrupt this very process.
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_uint32()
+            if not kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code)):
+                return False
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(ctypes.c_void_p(handle))
     try:
         os.kill(pid, 0)
         return True
@@ -299,7 +315,8 @@ def terminate_pid(pid: int) -> None:
             return
         time.sleep(0.1)
     try:
-        os.kill(pid, signal.SIGKILL)
+        # Windows has no SIGKILL; os.kill(SIGTERM) already terminates hard there.
+        os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
     except OSError:
         pass
 
@@ -373,6 +390,7 @@ def find_processes_matching(
                     "Get-CimInstance Win32_Process | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress",
                 ],
                 text=True,
+                **no_window_kwargs(),
             )
             data = json.loads(out)
         except (OSError, subprocess.CalledProcessError, json.JSONDecodeError):
@@ -394,6 +412,15 @@ def find_processes_matching(
         return pids
 
     return []
+
+
+def no_window_kwargs() -> dict[str, Any]:
+    """subprocess kwargs that stop Windows flashing a console for each child (empty elsewhere)."""
+    if sys.platform != "win32":
+        return {}
+    import subprocess
+
+    return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
 
 
 def child_pdeathsig() -> None:
@@ -426,16 +453,23 @@ def spawn_parent_death_watchdog() -> None:
             import ctypes
 
             kernel32 = ctypes.windll.kernel32
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.WaitForSingleObject.restype = ctypes.c_uint32
             SYNCHRONIZE = 0x00100000
             handle = kernel32.OpenProcess(SYNCHRONIZE, False, parent)
             if not handle:
                 os._exit(1)
             try:
                 WAIT_OBJECT_0 = 0x00000000
-                while kernel32.WaitForSingleObject(handle, 1000) != WAIT_OBJECT_0:
-                    pass
+                WAIT_FAILED = 0xFFFFFFFF
+                while True:
+                    result = kernel32.WaitForSingleObject(ctypes.c_void_p(handle), 1000)
+                    if result == WAIT_OBJECT_0:
+                        break
+                    if result == WAIT_FAILED:
+                        time.sleep(1.0)  # don't spin if the wait itself is failing
             finally:
-                kernel32.CloseHandle(handle)
+                kernel32.CloseHandle(ctypes.c_void_p(handle))
             os._exit(1)
 
         while True:

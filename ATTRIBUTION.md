@@ -74,6 +74,7 @@ Major libraries used by the desktop app (not an exhaustive dependency list). Rus
 | emoji-picker-element | Emoji picker | Apache-2.0 | [nolanlawson/emoji-picker-element](https://github.com/nolanlawson/emoji-picker-element) |
 | Giphy JS SDK (`@giphy/js-fetch-api`) | GIF and sticker search | MIT | [Giphy/giphy-js](https://github.com/Giphy/giphy-js) |
 | SunCalc | Sunrise/sunset times for the automatic theme | BSD-2-Clause | [mourner/suncalc](https://github.com/mourner/suncalc) |
+| qrcode-generator | Draws the Telegram login QR code | MIT | [kazuhikoarase/qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator) |
 | python-build-standalone | Embedded CPython for connector sidecars | MPL-2.0 (runtime) · PSF (CPython) | [astral-sh/python-build-standalone](https://github.com/astral-sh/python-build-standalone) |
 | rusqlite (bundled SQLite) | Local message store | MIT (rusqlite); SQLite is public domain | [rusqlite](https://github.com/rusqlite/rusqlite) |
 | tokio | Async runtime, sidecar processes | MIT | [tokio-rs/tokio](https://github.com/tokio-rs/tokio) |

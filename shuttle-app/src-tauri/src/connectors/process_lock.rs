@@ -72,7 +72,8 @@ fn pid_alive(pid: i32) -> bool {
 
 #[cfg(windows)]
 fn pid_alive(pid: i32) -> bool {
-    Command::new("tasklist")
+    let mut cmd = Command::new("tasklist");
+    super::process_tree::hide_console(&mut cmd)
         .args(["/FI", &format!("PID eq {pid}"), "/NH"])
         .output()
         .map(|o| {
@@ -115,7 +116,8 @@ fn cmdline_looks_like_connector(pid: i32, connector_id: &str) -> bool {
     let script = format!(
         "(Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\" -ErrorAction SilentlyContinue).CommandLine"
     );
-    let Ok(output) = Command::new("powershell")
+    let mut cmd = Command::new("powershell");
+    let Ok(output) = super::process_tree::hide_console(&mut cmd)
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -166,7 +168,8 @@ fn kill_pid(pid: i32) {
 
 #[cfg(windows)]
 fn kill_pid(pid: i32) {
-    let _ = Command::new("taskkill")
+    let mut cmd = Command::new("taskkill");
+    let _ = super::process_tree::hide_console(&mut cmd)
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .output();
 }

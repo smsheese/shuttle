@@ -23,6 +23,7 @@ from shuttle_ipc import (
     emit_event,
     emit_status,
     log,
+    no_window_kwargs,
     now_iso,
     read_line,
     req_account_id,
@@ -88,7 +89,9 @@ class SignalSession:
         cmd = [str(binary), "-a", self.phone, "--config", str(self.dir / "config"), "register"]
         if self.credentials.get("captcha"):
             cmd.extend(["--captcha", str(self.credentials["captcha"])])
-        result = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        result = subprocess.run(
+            cmd, env=env, capture_output=True, text=True, **no_window_kwargs()
+        )
         log(CONNECTOR_ID, result.stderr[-500:] if result.stderr else result.stdout[-200:])
         if result.returncode != 0 and "captcha" in (result.stderr or "").lower():
             emit_auth(
@@ -109,6 +112,7 @@ class SignalSession:
             env=env,
             capture_output=True,
             text=True,
+            **no_window_kwargs(),
         )
         if result.returncode != 0:
             emit_error(result.stderr.strip() or "signal-cli verify failed")
@@ -124,6 +128,7 @@ class SignalSession:
             text=True,
             bufsize=1,
             preexec_fn=child_pdeathsig if sys.platform == "linux" else None,
+            **no_window_kwargs(),
         )
         threading.Thread(target=self._read, daemon=True).start()
         emit_status(self.account_id, "connected", self.phone)

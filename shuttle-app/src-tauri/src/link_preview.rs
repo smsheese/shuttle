@@ -442,6 +442,12 @@ fn embed_page(provider: &str, id: &str) -> Option<String> {
         "vimeo" if (5..=12).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()) => {
             format!("https://player.vimeo.com/video/{id}?autoplay=1&dnt=1")
         }
+        "instagram-reel" | "instagram-p"
+            if (5..=20).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
+        {
+            let kind = if provider == "instagram-reel" { "reel" } else { "p" };
+            format!("https://www.instagram.com/{kind}/{id}/embed/")
+        }
         _ => return None,
     };
     Some(format!(

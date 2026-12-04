@@ -35,6 +35,7 @@ from shuttle_ipc import (
     file_lock_exclusive,
     file_unlock,
     find_processes_matching,
+    no_window_kwargs,
     pid_alive,
     parse_timestamp_strict,
     spawn_parent_death_watchdog,
@@ -114,6 +115,9 @@ def read_line() -> Optional[dict[str, Any]]:
 # hand it back on their own, so both calls are Linux + glibc only and do nothing anywhere else.
 _M_ARENA_MAX = -8
 try:
+    # CDLL(None) raises TypeError on Windows, which used to crash the connector on every start.
+    if sys.platform != "linux":
+        raise OSError("glibc heap tuning is Linux-only")
     _libc = ctypes.CDLL(None)
     _mallopt = _libc.mallopt
     _mallopt.argtypes = [ctypes.c_int, ctypes.c_int]
@@ -121,7 +125,7 @@ try:
     _malloc_trim = _libc.malloc_trim
     _malloc_trim.argtypes = [ctypes.c_size_t]
     _malloc_trim.restype = ctypes.c_int
-except (AttributeError, OSError):
+except (AttributeError, OSError, TypeError):
     _mallopt = None
     _malloc_trim = None
 
@@ -397,6 +401,150 @@ class GowaClient:
                 Path(temporary).unlink(missing_ok=True)
 
 
+# --- View once messages ----------------------------------------------------------------------
+#
+# WhatsApp never gives a linked device the content of a view once message, only the fact that
+# one arrived. GOWA v9.9.0 forwards no webhook and stores nothing for it, so the only trace is a
+# line in its log, and only at debug level. GOWA is therefore started in debug mode, and its
+# output is read here: view once lines become messages, debug lines are dropped unwritten.
+
+VIEW_ONCE_TEXT = "View once photo, video or voice message. Open it on your phone."
+
+_ANSI_RE = re.compile("\x1b\\[[0-9;]*m")
+# "[Client-<device id> WARN] Unavailable message <id> from <sender in chat | chat> (type: ...)".
+# The device GOWA loads first at startup logs as plain "Client".
+_VIEW_ONCE_RE = re.compile(
+    r'\[Client(?:-(?P<device>[^\s\]/]+))? WARN\] Unavailable message (?P<id>\S+) '
+    r'from (?P<source>.+?) \(type: "view_once"\)'
+)
+_MESSAGE_NODE_RE = re.compile(r"<message\s([^>]*)>")
+_ATTR_RE = re.compile(r'(\w+)="([^"]*)"')
+
+
+def _bare_jid(jid: Any) -> str:
+    """A JID without its `:device` suffix."""
+    raw = str(jid or "").strip()
+    if "@" not in raw:
+        return ""
+    return f"{jid_core_user(raw)}@{raw.rsplit('@', 1)[1]}"
+
+
+class ViewOnceWatcher:
+    """Reads GOWA's log lines and returns a note for each view once message in them."""
+
+    def __init__(self) -> None:
+        # message id -> attributes of the received node, which carries the send time and names.
+        self._nodes: dict[str, dict[str, str]] = {}
+
+    def feed(self, raw: bytes) -> Optional[dict[str, Any]]:
+        if b"view_once" not in raw:
+            return None
+        line = _ANSI_RE.sub("", raw.decode("utf-8", "replace"))
+        found = _VIEW_ONCE_RE.search(line)
+        if not found:
+            node = _MESSAGE_NODE_RE.search(line)
+            if node and "<unavailable " in line:
+                attrs = dict(_ATTR_RE.findall(node.group(1)))
+                if attrs.get("id"):
+                    self._nodes[attrs["id"]] = attrs
+                    while len(self._nodes) > 100:
+                        del self._nodes[next(iter(self._nodes))]
+            return None
+        sender, _, chat = found.group("source").partition(" in ")
+        return {
+            "device": found.group("device"),
+            "id": found.group("id"),
+            "sender": _bare_jid(sender),
+            "chat": _bare_jid(chat or sender),
+            "node": self._nodes.pop(found.group("id"), {}),
+        }
+
+
+_view_once_lock = threading.Lock()
+# Notes for an account whose session is not connected yet.
+_view_once_waiting: list[dict[str, Any]] = []
+
+
+def first_stored_device_jid() -> str:
+    """The number of the device GOWA loads first, the one that logs without a device id."""
+    import sqlite3
+
+    db = whatsapp_db_path()
+    if not db.is_file():
+        return ""
+    try:
+        with contextlib.closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+            row = conn.execute("SELECT jid FROM whatsmeow_device LIMIT 1").fetchone()
+    except sqlite3.Error as e:
+        log(f"device lookup: {e}")
+        return ""
+    return str(row[0]) if row else ""
+
+
+def dispatch_view_once(note: dict[str, Any]) -> None:
+    device = note.get("device") or first_stored_device_jid()
+    session = route_webhook({"session_id": device, "device_id": device}, _sessions_by_account)
+    if session is None or not session._self_jid:
+        with _view_once_lock:
+            _view_once_waiting.append(note)
+            del _view_once_waiting[:-50]
+        return
+    try:
+        session.emit_view_once(note)
+    except Exception as e:
+        log(f"view once message: {e}")
+
+
+def retry_waiting_view_once() -> None:
+    with _view_once_lock:
+        waiting, _view_once_waiting[:] = list(_view_once_waiting), []
+    for note in waiting:
+        dispatch_view_once(note)
+
+
+def _read_gowa_stdout(stream: Any) -> None:
+    watcher = ViewOnceWatcher()
+    for raw in iter(stream.readline, b""):
+        try:
+            note = watcher.feed(raw)
+        except Exception as e:
+            log(f"GOWA log: {e}")
+            continue
+        if note:
+            # Delivering it may call GOWA, which can only answer while its output is being read.
+            threading.Thread(target=dispatch_view_once, args=(note,), daemon=True).start()
+
+
+def _keep_gowa_stderr(stream: Any, path: Path) -> None:
+    """Append GOWA's errors and notices to gowa.log, leaving out the debug lines."""
+    try:
+        out: Any = open(path, "ab")
+    except OSError as e:
+        log(f"gowa.log: {e}")
+        out = None
+    for raw in iter(stream.readline, b""):
+        if out is None or b"level=debug" in raw:
+            continue
+        try:
+            out.write(raw)
+            out.flush()
+        except OSError:
+            out = None  # keep draining, or GOWA blocks on a full pipe
+    if out is not None:
+        out.close()
+
+
+def watch_gowa_output(proc: Any, log_path: Path) -> None:
+    if getattr(proc, "stdout", None) is not None:
+        threading.Thread(
+            target=_read_gowa_stdout, args=(proc.stdout,), daemon=True, name="gowa-stdout"
+        ).start()
+    if getattr(proc, "stderr", None) is not None:
+        threading.Thread(
+            target=_keep_gowa_stderr, args=(proc.stderr, log_path), daemon=True, name="gowa-stderr"
+        ).start()
+
+
 def load_or_start_gowa(
     webhook_url: Optional[str] = None,
 ) -> tuple[str, tuple[str, str], Optional[subprocess.Popen]]:
@@ -443,7 +591,7 @@ def load_or_start_gowa(
                 "APP_HOST": "127.0.0.1",
                 "APP_PORT": str(port),
                 "APP_OS": "Shuttle",
-                "APP_DEBUG": "false",
+                "APP_DEBUG": "true",  # needed to see view once messages, see above
                 "APP_BASIC_AUTH": f"{GOWA_USER}:{password}",
                 "WHATSAPP_AUTO_MARK_READ": "false",
                 "WHATSAPP_AUTO_DOWNLOAD_MEDIA": "false",
@@ -469,14 +617,16 @@ def load_or_start_gowa(
             cmd,
             cwd=str(home),
             env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=open(home / "gowa.log", "ab"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             # Stay in the connector process tree so Shuttle/connector death cleans GOWA up.
             preexec_fn=child_pdeathsig if sys.platform == "linux" else None,
+            **no_window_kwargs(),
         )
-        state_path.write_text(
-            json.dumps({"url": url, "password": password, "pid": proc.pid, "port": port})
-        )
+        watch_gowa_output(proc, home / "gowa.log")
+        state = {"url": url, "password": password, "pid": proc.pid, "port": port}
+        state["owner"] = os.getpid()
+        state_path.write_text(json.dumps(state))
         if not wait_http(url, (GOWA_USER, password), timeout=25):
             proc.kill()
             try:
@@ -501,7 +651,9 @@ def _try_reuse_gowa(
         url = state.get("url")
         password = state.get("password")
         pid = state.get("pid")
-        if url and password and pid and pid_alive(int(pid)):
+        # Only the process that started GOWA is reading its output.
+        mine = state.get("owner") == os.getpid()
+        if mine and url and password and pid and pid_alive(int(pid)):
             if wait_http(url, (GOWA_USER, password), timeout=3):
                 return url, (GOWA_USER, password), None
             log(f"GOWA pid {pid} alive but HTTP not ready; replacing")
@@ -3100,6 +3252,7 @@ class WhatsAppSession:
             }
         )
         self._emit("account.connected", {"identity": identity})
+        retry_waiting_view_once()
         self._start_listeners()
         self.start_sync(force=True)
 
@@ -5146,6 +5299,33 @@ class WhatsAppSession:
                 if isinstance(v, str) and v.strip():
                     return v.strip()
         return None
+
+    def emit_view_once(self, note: dict[str, Any]) -> None:
+        """A view once message arrived: say so in the chat, since its content stays on the phone."""
+        node = note["node"]
+        chat, sender = note["chat"], note["sender"]
+        if not chat or not sender:
+            return
+        direct = jid_core_user(chat) == jid_core_user(sender)
+        from_me = jids_same(canonical_chat_jid(sender, self._lid_map), self._self_jid or "")
+        data: dict[str, Any] = {
+            "id": note["id"],
+            "chat_id": chat,
+            "timestamp": node.get("t") or int(time.time()),
+            "is_from_me": from_me,
+            "body": VIEW_ONCE_TEXT,
+        }
+        phone = _bare_jid(node.get("participant_pn") or node.get("sender_pn"))
+        if sender.endswith("@lid") and phone:
+            self._learn_lid(sender, phone)
+            if direct:
+                data["chat_id"], data["chat_lid"] = phone, chat
+            sender = phone
+        sender = canonical_chat_jid(sender, self._lid_map)
+        data["from"] = data["sender_jid"] = sender
+        if node.get("notify") and not from_me:
+            data["from_name"] = node["notify"]
+        self._emit_incoming(data)
 
     def _emit_incoming(self, data: dict[str, Any]) -> None:
         inner = data.get("message") if isinstance(data.get("message"), dict) else data

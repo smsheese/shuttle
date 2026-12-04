@@ -130,6 +130,8 @@ Primary key `(conversation_id, target_remote_id, reactor_id)`: one reactor has o
 
 Sidecar events carry `payload.history`. It is `true` for bulk sync (connect-time sync, the one-time backfill, history-dump import, opening a chat) and `false` for live delivery and the periodic catch-up. It decides only whether a message notifies, and whether an old message is announced to the UI (`message.received` is not sent for history older than the inbox baseline). For WhatsApp it does not change unread, titles or chat order. Other connectors keep their previous title rules. `chat.synced` tells the UI to reload the open thread after `sync_chat`.
 
+**Background sync order.** The core handles a connector's events one at a time, in the order they are written, so anything a connector writes ahead of a new message delays it. A connector with a large backlog should list chats first (`conversation.updated` with `last_message_at` and `preview`), read the most recent chats before older ones, and keep only a little work in flight. The Telegram connector (`Backfill` in `connectors/telegram-connector.py`) sends one background request at a time and waits for its answer to be written out. Opened chats skip the queue. It remembers the newest message read per chat in `connectors/telegram/<account>/backfill.json`, so a restart only fetches what is new; delete that file to make it read the history again. A chat is still read in full when it is opened.
+
 Outbound status moves `pending` → `sent` (the network's message ID is stored in `remote_id`) or `failed`. See [Chat state rules](#chat-state-rules).
 
 ### Inbox metadata (`inbox_meta`, `accounts/<id>/inbox.sqlite`)
@@ -395,6 +397,8 @@ The core forwards internal events to the frontend via Tauri `emit("shuttle-event
 | `status.feed` | WhatsApp status/stories snapshot or one new status | `account_id`, `items[]` (each with `posts[]`) and/or `upsert`. A post carries `thumbnail_path` when its media has a preview, and `link_preview` (`url`, `title`, `thumbnail_path` or `null`) when the status is a link |
 | `status.media` | Downloaded status media for the story viewer | `account_id`, `message_id`, `media_path` / `error` |
 | `account.avatar` | Connected account profile photo for the rail | `account_id`, `avatar_data` (data URL) |
+| `account.folders` | Telegram chat folders changed (stored in the account's `metadata.folders`) | `account_id`, `folders[]` of `id`, `title`, `icon` |
+| `folder.synced` | A Telegram folder's chats were all read; the open list reloads once | `account_id`, `folder_id` |
 | `media.thumbnails` | Connector extracted previews for messages it already reported | `items[]` of `conversation_id`, `message_id`, `thumbnail_path` (the core merges them into message metadata; the UI event carries only `account_id`) |
 | `media.purged` | Retention deleted cached media and reset those messages' `media_path` | `accounts[]` (UI event only) |
 | `conversation.updated` | Chat upserted from sidecar, or changed by a merge or `chat.read` | `account_id`, `conversation` (`unread_total` on read events) |
@@ -408,6 +412,8 @@ The core forwards internal events to the frontend via Tauri `emit("shuttle-event
 | `reminder.fired` | Due note timer/alarm delivered | `note_id`, `conversation_id`, `account_id` |
 | `scheduled_message.sent` | Queued outbound message dispatched | `scheduled_message_id`, `conversation_id`, `account_id` |
 | *(passthrough)* | Other sidecar events | `account_id`, `data` |
+
+Connector events with no UI event of their own: `chat.folders` (`remote_id`, `folder_ids[]`) stores a chat's Telegram folders in its `metadata.folder_ids`, which the chat list filters on (`list_conversations` takes an optional `folder_id`).
 
 Subscribe in the frontend:
 
@@ -473,7 +479,7 @@ Built with `./connectors/build.sh` for local dev launchers, or run directly — 
 | Binary | Source | Auth | Backend |
 |--------|--------|------|---------|
 | `whatsapp-connector` | `connectors/whatsapp-connector.py` | Live QR via GOWA | [GOWA](https://github.com/aldinokemal/go-whatsapp-web-multidevice) REST, loopback webhook, and WebSocket on `127.0.0.1` |
-| `telegram-connector` | `connectors/telegram-connector.py` | Phone + code, optional 2FA | TDLib `tdjson` (own `api_id` / `api_hash`) |
+| `telegram-connector` | `connectors/telegram-connector.py` | QR code (scan under Settings → Devices) or phone + code, optional 2FA | TDLib `tdjson` (own `api_id` / `api_hash`) |
 | `signal-connector` | `connectors/signal-connector.py` | Phone registration | signal-cli JSON-RPC |
 | `messenger-connector` | `connectors/messenger-connector.py` | Email + password | `fbchat` (unofficial) |
 | `instagram-connector` | `connectors/instagram-connector.py` | Username + password, 2FA | `instagrapi` (unofficial) |
@@ -497,6 +503,7 @@ Media downloads report completion through `media.downloaded`; the download comma
 11. Names: each chat's `names` come from the address book, the group subject, the business verified name and the push name. The account's own name is allowed only for the self chat; phone numbers and JIDs are never sent as names. Contacts and account-scoped pinned/archived settings refresh about every minute, including cached chats outside the catch-up page. Group subjects come from `GET /user/my/groups`, refreshed every five minutes after the first non-empty response (empty/failed initial results retry each minute). Failed or transiently empty contacts/group responses preserve existing names. Settings from whatsmeow take precedence over stale flags on GOWA chat rows.
 12. Sending uses `POST /send/message`; a reply adds `reply_message_id` (GOWA looks the quoted message and its author up in its own store, so the request carries no participant; a group reply works the same way). GOWA v9.9.0 documents `reply_message_id` for text only: for images, video, audio, stickers and files the connector still sends the field, but GOWA may ignore it, so a media reply can arrive unlinked. The reply carries the WhatsApp message ID, which goes back to the core with the request ID. `mark_read` calls `POST /message/{id}/read` for the newest inbound message, if the core sent one.
 13. Per-account isolation: pinned and archived flags are read from WhatsApp's chat settings only for this account's own JID, since the table is shared by every account in GOWA's database. Media, avatars and previews go to the account's own cache folder (see [storage.md](storage.md)).
+14. View once messages: WhatsApp sends a linked device no content, and GOWA v9.9.0 forwards and stores nothing for them. Its only trace is whatsmeow's `Unavailable message … (type: "view_once")` warning, so the connector starts GOWA with `APP_DEBUG=true` and reads its output: that line (plus the received node, for the send time and the sender's name) becomes an incoming message saying to open it on the phone. Debug lines are dropped; the rest of stderr goes to `gowa/gowa.log` as before. Only the process that started GOWA can read it, so a GOWA left by another process is replaced, not reused. An external GOWA (`SHUTTLE_GOWA_URL`) reports no view once messages. Check both log lines when moving the GOWA pin.
 
 If GOWA is already running locally, set `SHUTTLE_GOWA_URL` (loopback only) and optional `SHUTTLE_GOWA_USER` / `SHUTTLE_GOWA_PASSWORD`.
 

@@ -2364,6 +2364,23 @@ fn a_caption_from_a_later_report_replaces_the_placeholder_body() {
 }
 
 #[test]
+fn media_facts_replace_an_old_text_label() {
+    let f = fx();
+    let mut first = msg("T1", "Photo: harbour", at(&f, 10), false);
+    first.metadata = json!({ "id": "T1", "text": "Photo: harbour" });
+    ingest(&f, WA_GROUP, &[], false, first);
+
+    let mut later = msg("T1", "harbour", at(&f, 10), false);
+    later.metadata = json!({ "id": "T1", "text": "harbour", "media_type": "image" });
+    ingest(&f, WA_GROUP, &[], true, later);
+
+    let c = conv(&f, WA_GROUP);
+    let stored = newest(&f.db, &c.id, 10).unwrap();
+    assert_eq!(stored[0].body, "harbour");
+    assert_eq!(stored[0].metadata["media_type"], "image");
+}
+
+#[test]
 fn stored_unknown_bodies_are_repaired_from_the_caption() {
     let dir = tempfile::tempdir().unwrap();
     let account = {
@@ -2617,4 +2634,104 @@ fn an_edited_poll_keeps_the_votes_already_folded() {
         "a removed option is gone, a new one starts empty"
     );
     assert_eq!(poll.options[0].voters[0].id, "ann@s.whatsapp.net");
+}
+
+#[test]
+fn a_new_account_is_pending_until_its_login_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let kept = db.create_account("whatsapp", "Old").unwrap().id;
+    let new = db.create_account("telegram", "New").unwrap().id;
+    db.mark_setup_pending(&new).unwrap();
+
+    // Only the account still being set up is listed as abandoned; existing accounts are safe.
+    assert_eq!(db.setup_pending_account_ids().unwrap(), vec![new.clone()]);
+
+    // A failed or half-finished login leaves it pending.
+    db.update_account_status(&new, AccountStatus::AwaitingAuth).unwrap();
+    assert_eq!(db.setup_pending_account_ids().unwrap(), vec![new.clone()]);
+
+    // The first successful login keeps the account for good.
+    db.update_account_status(&new, AccountStatus::Connected).unwrap();
+    assert!(db.setup_pending_account_ids().unwrap().is_empty());
+    assert!(db.get_account(&new).unwrap().metadata.get(SETUP_PENDING).is_none());
+    assert!(db.get_account(&kept).is_ok());
+}
+
+#[test]
+fn a_telegram_folder_lists_and_counts_only_its_chats() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let acct = db.create_account("telegram", "TG").unwrap().id;
+    for (remote, title) in [("1", "Ann"), ("2", "Ben"), ("3", "Cy")] {
+        db.apply_conversation_event(
+            &acct,
+            &ConversationEvent {
+                remote_id: remote.into(),
+                legacy_title: Some(title.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let put = |remote: &str, ids: Value| {
+        db.merge_conversation_metadata(&acct, remote, &json!({ "folder_ids": ids }))
+            .unwrap();
+    };
+    put("1", json!(["10"]));
+    put("2", json!(["10", "11"]));
+    put("3", json!([]));
+
+    let titles = |folder: Option<&str>| -> Vec<String> {
+        let mut t: Vec<String> = db
+            .list_conversations_in(Some(&acct), None, None, folder, false, 0, 50)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.title)
+            .collect();
+        t.sort();
+        t
+    };
+    assert_eq!(titles(None), ["Ann", "Ben", "Cy"]);
+    assert_eq!(titles(Some("10")), ["Ann", "Ben"]);
+    assert_eq!(titles(Some("11")), ["Ben"]);
+    assert!(titles(Some("99")).is_empty());
+    assert_eq!(
+        db.count_conversations_in(Some(&acct), None, None, Some("10"), false).unwrap(),
+        2
+    );
+    assert_eq!(
+        db.count_conversations_in(Some(&acct), None, None, None, false).unwrap(),
+        3
+    );
+}
+
+#[test]
+fn alias_lookup_only_reads_chats_that_have_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(dir.path()).unwrap();
+    let account = db.create_account("telegram", "TG").unwrap().id;
+    let path = dir
+        .path()
+        .join("accounts")
+        .join(&account)
+        .join("inbox.sqlite");
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let sql = format!(
+        "EXPLAIN QUERY PLAN SELECT id FROM conversations WHERE {}",
+        super::chat::ALIAS_FILTER
+    );
+    let plan: Vec<String> = conn
+        .prepare(&sql)
+        .unwrap()
+        .query_map(rusqlite::params![account, "x"], |r| r.get(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    // Without this index every unknown chat parses the metadata of every stored chat.
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("idx_conversations_aliased")),
+        "{plan:?}"
+    );
 }

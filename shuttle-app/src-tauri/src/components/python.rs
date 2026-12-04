@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+use crate::connectors::process_tree::hide_console;
+
 const MIN_PYTHON: (u32, u32) = (3, 12);
 
 pub fn system_python_candidates() -> Vec<(String, Vec<String>)> {
@@ -32,7 +34,7 @@ fn python_meets_minimum(bin: &str, extra_args: &[String]) -> bool {
     for arg in extra_args {
         cmd.arg(arg);
     }
-    let output = match cmd
+    let output = match hide_console(&mut cmd)
         .args([
             "-c",
             "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')",
@@ -55,7 +57,8 @@ fn python_import_probe(bin: &str, extra_args: &[String]) -> bool {
     for arg in extra_args {
         cmd.arg(arg);
     }
-    cmd.args(["-c", "import ssl, sqlite3"])
+    hide_console(&mut cmd)
+        .args(["-c", "import ssl, sqlite3"])
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
@@ -67,7 +70,7 @@ pub fn python_version(bin: &str, extra_args: &[String]) -> Option<String> {
     for arg in extra_args {
         cmd.arg(arg);
     }
-    let output = cmd
+    let output = hide_console(&mut cmd)
         .args([
             "-c",
             "import sys; print('.'.join(str(part) for part in sys.version_info[:3]))",
@@ -121,6 +124,11 @@ pub fn python_deps_dir(components_root: &PathBuf, connector_id: &str) -> Option<
         _ => None,
     }?;
     let path = components_root.join("python-deps").join(dep);
+    // Packs published before 0.7.1 wrap the packages in a folder named after the connector.
+    let nested = path.join(dep);
+    if nested.is_dir() && !path.join(format!("{dep}.py")).exists() && path.read_dir().map_or(false, |d| d.count() == 1) {
+        return Some(nested);
+    }
     if path.exists() {
         Some(path)
     } else {
